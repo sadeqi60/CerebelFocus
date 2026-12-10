@@ -1,0 +1,1419 @@
+/**
+ * CerebelFocus — Client-Side Native-to-MNI Cerebellar Ataxia DBS Pipeline
+ * 100% In-Browser (Zero PHI Upload):
+ *  1. NIfTI-1 (.nii / .nii.gz) parser & canonical RAS+ world-coordinate sampler
+ *  2. 6-DOF Rigid Co-registration (Native Post-op CT/MRI -> Native Pre-op MRI, NMI + metal masking)
+ *  3. Native Pre-op MRI -> MNI152 Infratentorial/Cerebellar Normalization (12-DOF + Built-in WebGPU SynthMorph v3 FP16)
+ *  4. Mini-WarpDrive local Gaussian deformation field
+ *  5. Automatic 3D DBS Electrode Reconstruction (Post-op CT & Post-op MRI) + Multi-Method Orientation (CT DiODe v2, COM, X-Ray)
+ */
+
+// ---- 4x4 Matrix Helpers (Row-Major Float64Array[16]) ----
+export function mat4Identity() {
+  return new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+}
+
+export function mat4Mul(a, b) {
+  const out = new Float64Array(16);
+  for (let r = 0; r < 4; r++) {
+    const r4 = r * 4;
+    for (let c = 0; c < 4; c++) {
+      out[r4 + c] =
+        a[r4] * b[c] +
+        a[r4 + 1] * b[4 + c] +
+        a[r4 + 2] * b[8 + c] +
+        a[r4 + 3] * b[12 + c];
+    }
+  }
+  return out;
+}
+
+export function mat4Invert(m) {
+  const a = Array.from(m);
+  const inv = [
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+    0, 0, 0, 1,
+  ];
+  // Gauss-Jordan elimination on 4x4
+  for (let col = 0; col < 4; col++) {
+    let pivotRow = col;
+    let maxVal = Math.abs(a[col * 4 + col]);
+    for (let r = col + 1; r < 4; r++) {
+      const v = Math.abs(a[r * 4 + col]);
+      if (v > maxVal) { maxVal = v; pivotRow = r; }
+    }
+    if (maxVal < 1e-12) return mat4Identity();
+    if (pivotRow !== col) {
+      for (let c = 0; c < 4; c++) {
+        [a[col * 4 + c], a[pivotRow * 4 + c]] = [a[pivotRow * 4 + c], a[col * 4 + c]];
+        [inv[col * 4 + c], inv[pivotRow * 4 + c]] = [inv[pivotRow * 4 + c], inv[col * 4 + c]];
+      }
+    }
+    const diag = a[col * 4 + col];
+    for (let c = 0; c < 4; c++) {
+      a[col * 4 + c] /= diag;
+      inv[col * 4 + c] /= diag;
+    }
+    for (let r = 0; r < 4; r++) {
+      if (r === col) continue;
+      const f = a[r * 4 + col];
+      for (let c = 0; c < 4; c++) {
+        a[r * 4 + c] -= f * a[col * 4 + c];
+        inv[r * 4 + c] -= f * inv[col * 4 + c];
+      }
+    }
+  }
+  return new Float64Array(inv);
+}
+
+export function buildAffineMat({ tx = 0, ty = 0, tz = 0, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1, shxy = 0, shxz = 0, shyz = 0 }) {
+  const deg = Math.PI / 180;
+  const cx = Math.cos(rx * deg), sxr = Math.sin(rx * deg);
+  const cy = Math.cos(ry * deg), syr = Math.sin(ry * deg);
+  const cz = Math.cos(rz * deg), szr = Math.sin(rz * deg);
+
+  const Rx = new Float64Array([1, 0, 0, 0, 0, cx, -sxr, 0, 0, sxr, cx, 0, 0, 0, 0, 1]);
+  const Ry = new Float64Array([cy, 0, syr, 0, 0, 1, 0, 0, -syr, 0, cy, 0, 0, 0, 0, 1]);
+  const Rz = new Float64Array([cz, -szr, 0, 0, szr, cz, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  const S = new Float64Array([sx, shxy, shxz, 0, 0, sy, shyz, 0, 0, 0, sz, 0, 0, 0, 0, 1]);
+  const R = mat4Mul(Rz, mat4Mul(Ry, Rx));
+  const RS = mat4Mul(R, S);
+  RS[3] = tx;
+  RS[7] = ty;
+  RS[11] = tz;
+  return RS;
+}
+
+// ---- Stage 1: Native NIfTI-1 (.nii / .nii.gz) Parser ----
+async function maybeGunzip(arrayBuffer) {
+  const u8 = new Uint8Array(arrayBuffer);
+  if (u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b) {
+    if (typeof DecompressionStream === "undefined") {
+      throw new Error("Browser does not support DecompressionStream('gzip'). Please use Chrome, Edge, Safari, or Firefox.");
+    }
+    const ds = new DecompressionStream("gzip");
+    const stream = new Blob([u8]).stream().pipeThrough(ds);
+    return await new Response(stream).arrayBuffer();
+  }
+  return arrayBuffer;
+}
+
+export async function parseNiftiFile(file) {
+  const rawBuf = await file.arrayBuffer();
+  const buf = await maybeGunzip(rawBuf);
+  const dv = new DataView(buf);
+  const sizeofHdrLE = dv.getInt32(0, true);
+  const le = sizeofHdrLE === 348;
+  if (!le && dv.getInt32(0, false) !== 348) {
+    throw new Error(`Invalid NIfTI-1 header in ${file.name}`);
+  }
+
+  const nx = dv.getInt16(42, le);
+  const ny = dv.getInt16(44, le);
+  const nz = dv.getInt16(46, le);
+  const datatype = dv.getInt16(70, le);
+  const dx = Math.abs(dv.getFloat32(80, le)) || 1;
+  const dy = Math.abs(dv.getFloat32(84, le)) || 1;
+  const dz = Math.abs(dv.getFloat32(88, le)) || 1;
+  const voxOffset = Math.max(352, Math.floor(dv.getFloat32(108, le)));
+  let sclSlope = dv.getFloat32(112, le);
+  const sclInter = dv.getFloat32(116, le);
+  if (!Number.isFinite(sclSlope) || sclSlope === 0) sclSlope = 1;
+
+  const qformCode = dv.getInt16(252, le);
+  const sformCode = dv.getInt16(254, le);
+
+  let affine = mat4Identity();
+  if (sformCode > 0) {
+    affine = new Float64Array([
+      dv.getFloat32(280, le), dv.getFloat32(284, le), dv.getFloat32(288, le), dv.getFloat32(292, le),
+      dv.getFloat32(296, le), dv.getFloat32(300, le), dv.getFloat32(304, le), dv.getFloat32(308, le),
+      dv.getFloat32(312, le), dv.getFloat32(316, le), dv.getFloat32(320, le), dv.getFloat32(324, le),
+      0, 0, 0, 1,
+    ]);
+  } else if (qformCode > 0) {
+    const qfac = dv.getFloat32(76, le) < 0 ? -1 : 1;
+    const b = dv.getFloat32(256, le);
+    const c = dv.getFloat32(260, le);
+    const d = dv.getFloat32(264, le);
+    const a = Math.sqrt(Math.max(0, 1 - (b * b + c * c + d * d)));
+    const ox = dv.getFloat32(268, le);
+    const oy = dv.getFloat32(272, le);
+    const oz = dv.getFloat32(276, le);
+    affine = new Float64Array([
+      (a * a + b * b - c * c - d * d) * dx, 2 * (b * c - a * d) * dy, 2 * (b * d + a * c) * dz * qfac, ox,
+      2 * (b * c + a * d) * dx, (a * a + c * c - b * b - d * d) * dy, 2 * (c * d - a * b) * dz * qfac, oy,
+      2 * (b * d - a * c) * dx, 2 * (c * d + a * b) * dy, (a * a + d * d - b * b - c * c) * dz * qfac, oz,
+      0, 0, 0, 1,
+    ]);
+  } else {
+    affine[0] = dx; affine[5] = dy; affine[10] = dz;
+    affine[3] = -(nx * dx) / 2; affine[7] = -(ny * dy) / 2; affine[11] = -(nz * dz) / 2;
+  }
+
+  const nVox = nx * ny * nz;
+  const data = new Float32Array(nVox);
+  // NIfTI stores voxels in Fortran order: idx = x + nx * (y + ny * z)
+  const stride = voxOffset;
+  if (datatype === 2) {
+    const src = new Uint8Array(buf, stride, nVox);
+    for (let i = 0; i < nVox; i++) data[i] = src[i] * sclSlope + sclInter;
+  } else if (datatype === 4) {
+    for (let i = 0; i < nVox; i++) data[i] = dv.getInt16(stride + i * 2, le) * sclSlope + sclInter;
+  } else if (datatype === 512) {
+    for (let i = 0; i < nVox; i++) data[i] = dv.getUint16(stride + i * 2, le) * sclSlope + sclInter;
+  } else if (datatype === 8) {
+    for (let i = 0; i < nVox; i++) data[i] = dv.getInt32(stride + i * 4, le) * sclSlope + sclInter;
+  } else if (datatype === 16) {
+    for (let i = 0; i < nVox; i++) data[i] = dv.getFloat32(stride + i * 4, le) * sclSlope + sclInter;
+  } else if (datatype === 64) {
+    for (let i = 0; i < nVox; i++) data[i] = dv.getFloat64(stride + i * 8, le) * sclSlope + sclInter;
+  } else {
+    throw new Error(`Unsupported NIfTI datatype code: ${datatype}`);
+  }
+
+  return buildVolumeObject(file.name, [nx, ny, nz], [dx, dy, dz], affine, data, "F");
+}
+
+export function buildVolumeObject(name, shape, spacing, affine, data, order = "F") {
+  const [nx, ny, nz] = shape;
+  const invAffine = mat4Invert(affine);
+  // Estimate p2 / p98 percentiles by strided sampling
+  const step = Math.max(1, Math.floor(data.length / 25000));
+  const samples = [];
+  let min = Infinity, max = -Infinity;
+  for (let i = 0; i < data.length; i += step) {
+    const v = data[i];
+    if (!Number.isFinite(v)) continue;
+    if (v < min) min = v;
+    if (v > max) max = v;
+    if (v > 0) samples.push(v);
+  }
+  samples.sort((a, b) => a - b);
+  const p2 = samples.length ? samples[Math.floor(samples.length * 0.02)] : min;
+  const p98 = samples.length ? samples[Math.floor(samples.length * 0.98)] : max;
+
+  return { name, shape, spacing, affine, invAffine, data, order, min, max, p2, p98 };
+}
+
+export function sampleWorld(vol, wx, wy, wz) {
+  const m = vol.invAffine;
+  const fx = m[0] * wx + m[1] * wy + m[2] * wz + m[3];
+  const fy = m[4] * wx + m[5] * wy + m[6] * wz + m[7];
+  const fz = m[8] * wx + m[9] * wy + m[10] * wz + m[11];
+  const [nx, ny, nz] = vol.shape;
+  const x0 = Math.floor(fx), y0 = Math.floor(fy), z0 = Math.floor(fz);
+  if (x0 < 0 || y0 < 0 || z0 < 0 || x0 >= nx - 1 || y0 >= ny - 1 || z0 >= nz - 1) return 0;
+
+  const tx = fx - x0, ty = fy - y0, tz = fz - z0;
+  const d = vol.data;
+  if (vol.order === "F") {
+    const nxy = nx * ny;
+    const i000 = x0 + nx * y0 + nxy * z0;
+    const c00 = d[i000] * (1 - tx) + d[i000 + 1] * tx;
+    const c10 = d[i000 + nx] * (1 - tx) + d[i000 + nx + 1] * tx;
+    const c01 = d[i000 + nxy] * (1 - tx) + d[i000 + nxy + 1] * tx;
+    const c11 = d[i000 + nx + nxy] * (1 - tx) + d[i000 + nx + nxy + 1] * tx;
+    const c0 = c00 * (1 - ty) + c10 * ty;
+    const c1 = c01 * (1 - ty) + c11 * ty;
+    return c0 * (1 - tz) + c1 * tz;
+  } else {
+    const nyz = ny * nz;
+    const i000 = x0 * nyz + y0 * nz + z0;
+    const c00 = d[i000] * (1 - tz) + d[i000 + 1] * tz;
+    const c10 = d[i000 + nz] * (1 - tz) + d[i000 + nz + 1] * tz;
+    const c01 = d[i000 + nyz] * (1 - tz) + d[i000 + nyz + 1] * tz;
+    const c11 = d[i000 + nyz + nz] * (1 - tz) + d[i000 + nyz + nz + 1] * tz;
+    const c0 = c00 * (1 - ty) + c10 * ty;
+    const c1 = c01 * (1 - ty) + c11 * ty;
+    return c0 * (1 - tx) + c1 * tx;
+  }
+}
+
+export function buildMniRefVolume(mniRefMeta, mniRefU8) {
+  const [nx, ny, nz] = mniRefMeta.shape;
+  const [sx, sy, sz] = mniRefMeta.spacing;
+  const [ox, oy, oz] = mniRefMeta.origin;
+  const affine = new Float64Array([
+    sx, 0, 0, ox,
+    0, sy, 0, oy,
+    0, 0, sz, oz,
+    0, 0, 0, 1,
+  ]);
+  const data = new Float32Array(mniRefU8.length);
+  for (let i = 0; i < mniRefU8.length; i++) data[i] = mniRefU8[i];
+  return buildVolumeObject("MNI152_Ref_2mm", [nx, ny, nz], [sx, sy, sz], affine, data, "C");
+}
+
+// ---- Auto-detect Post-op Modality (CT vs MRI) ----
+export function detectPostopModality(vol) {
+  if (vol && vol.max > 1400 && vol.min < -200) return "ct";
+  return "mri";
+}
+
+// ---- Synthetic Native DBS Demo Case Generator (supports both Post-op CT and Post-op MRI) ----
+export function generateSyntheticNativeCase(mniRefVol, postopModality = "ct") {
+  const [nx, ny, nz] = mniRefVol.shape;
+  const mriData = new Float32Array(nx * ny * nz);
+  const postData = new Float32Array(nx * ny * nz);
+
+  // Known native MRI transform relative to MNI (simulating a patient in native scanner space)
+  const trueMniToNativeMri = buildAffineMat({ tx: 6.5, ty: -5.8, tz: 4.2, rx: 5.0, ry: -3.5, rz: 6.0, sx: 1.03, sy: 0.98, sz: 1.02 });
+  const trueNativeMriToMni = mat4Invert(trueMniToNativeMri);
+
+  // Known rigid mismatch between Post-op scan and Pre-op MRI
+  const trueMriToPost = buildAffineMat({ tx: -4.5, ty: 3.8, tz: -3.2, rx: -3.5, ry: 4.0, rz: -4.5 });
+  const trueMniToPost = mat4Mul(trueMriToPost, trueMniToNativeMri);
+  const truePostToMni = mat4Invert(trueMniToPost);
+
+  const [sx, sy, sz] = mniRefVol.spacing;
+  const [ox, oy, oz] = [mniRefVol.affine[3], mniRefVol.affine[7], mniRefVol.affine[11]];
+
+  // Ground-truth bilateral Dorsal Dentate Nucleus DBS electrodes in MNI space (with realistic C-marker rotation!)
+  const leadDefs = [
+    { tip: [-13.8, -58.6, -34.7], dir: [0.1392, 0.2563, 0.9565], ringDeg: 75, arcDeg: 8, rotDeg: 35, markerDist: 10.75 },
+    { tip: [15.0, -58.7, -34.7], dir: [-0.1392, 0.2563, 0.9565], ringDeg: 75, arcDeg: -8, rotDeg: -28, markerDist: 10.75 },
+  ];
+  for (const ld of leadDefs) {
+    const b = leadOrthonormalBasis(ld.ringDeg, ld.arcDeg);
+    const rr = (ld.rotDeg * Math.PI) / 180;
+    ld.mDir = [
+      Math.cos(rr) * b.u0[0] + Math.sin(rr) * b.v0[0],
+      Math.cos(rr) * b.u0[1] + Math.sin(rr) * b.v0[1],
+      Math.cos(rr) * b.u0[2] + Math.sin(rr) * b.v0[2],
+    ];
+  }
+
+  const isCT = postopModality === "ct";
+  const nyz = ny * nz;
+  for (let ix = 0; ix < nx; ix++) {
+    const wx = ox + ix * sx;
+    for (let iy = 0; iy < ny; iy++) {
+      const wy = oy + iy * sy;
+      for (let iz = 0; iz < nz; iz++) {
+        const wz = oz + iz * sz;
+        const idx = ix * nyz + iy * nz + iz;
+
+        // Native Pre-op MRI intensity
+        const mx = trueNativeMriToMni[0] * wx + trueNativeMriToMni[1] * wy + trueNativeMriToMni[2] * wz + trueNativeMriToMni[3];
+        const my = trueNativeMriToMni[4] * wx + trueNativeMriToMni[5] * wy + trueNativeMriToMni[6] * wz + trueNativeMriToMni[7];
+        const mz = trueNativeMriToMni[8] * wx + trueNativeMriToMni[9] * wy + trueNativeMriToMni[10] * wz + trueNativeMriToMni[11];
+        mriData[idx] = sampleWorld(mniRefVol, mx, my, mz) * 2.4;
+
+        // Native Post-op CT (bright metal > 2500 HU) or Post-op MRI (dark susceptibility void)
+        const cmx = truePostToMni[0] * wx + truePostToMni[1] * wy + truePostToMni[2] * wz + truePostToMni[3];
+        const cmy = truePostToMni[4] * wx + truePostToMni[5] * wy + truePostToMni[6] * wz + truePostToMni[7];
+        const cmz = truePostToMni[8] * wx + truePostToMni[9] * wy + truePostToMni[10] * wz + truePostToMni[11];
+        const brainVal = sampleWorld(mniRefVol, cmx, cmy, cmz);
+        let val = isCT ? (brainVal > 12 ? 32 + brainVal * 0.25 : -1000) : (brainVal * 2.2);
+
+        for (const ld of leadDefs) {
+          const vx = cmx - ld.tip[0], vy = cmy - ld.tip[1], vz = cmz - ld.tip[2];
+          const proj = vx * ld.dir[0] + vy * ld.dir[1] + vz * ld.dir[2];
+          if (proj >= -0.6 && proj <= 42.0) {
+            const px = vx - proj * ld.dir[0];
+            const py = vy - proj * ld.dir[1];
+            const pz = vz - proj * ld.dir[2];
+            const rad = Math.hypot(px, py, pz);
+            if (isCT && rad < 1.55) {
+              val = Math.max(val, 2900 - rad * 520);
+            } else if (!isCT && rad < 1.9) {
+              // Dark susceptibility signal void on post-op MRI
+              val = val * Math.max(0.02, (rad / 1.9) ** 2 * 0.25);
+            }
+            // Asymmetric radiopaque C-marker + directional CT streak signature at marker level
+            if (isCT && Math.abs(proj - ld.markerDist) <= 2.4 && rad >= 0.2 && rad <= 5.2) {
+              const cosA = (px * ld.mDir[0] + py * ld.mDir[1] + pz * ld.mDir[2]) / Math.max(1e-4, rad);
+              const axialW = Math.exp(-((proj - ld.markerDist) ** 2) / 2.2);
+              if (rad < 2.6) {
+                val += 950 * axialW * cosA * Math.exp(-((rad - 1.5) ** 2) / 1.4);
+              } else {
+                val += 340 * axialW * (0.75 * cosA + 0.25 * (2 * cosA * cosA - 1)) * Math.exp(-((rad - 3.3) ** 2) / 2.5);
+              }
+            }
+          }
+        }
+        postData[idx] = val;
+      }
+    }
+  }
+
+  const mriVol = buildVolumeObject("Demo_Native_Preop_T1w.nii.gz", [nx, ny, nz], [sx, sy, sz], new Float64Array(mniRefVol.affine), mriData, "C");
+  const postName = isCT ? "Demo_Native_Postop_CT.nii.gz" : "Demo_Native_Postop_MRI.nii.gz";
+  const ctVol = buildVolumeObject(postName, [nx, ny, nz], [sx, sy, sz], new Float64Array(mniRefVol.affine), postData, "C");
+  return { mriVol, ctVol, modality: postopModality };
+}
+
+// ---- Normalized Mutual Information (NMI) Metric ----
+function computeNMI(fixedPts, fixedBins, movingVol, fixedToMovingMat, nBins, maskMaxMoving = Infinity) {
+  const hist = new Float64Array(nBins * nBins);
+  const hF = new Float64Array(nBins);
+  const hM = new Float64Array(nBins);
+  const m = fixedToMovingMat;
+  const p2 = movingVol.p2;
+  const invRange = 1 / Math.max(1e-5, movingVol.p98 - p2);
+  let count = 0;
+
+  for (let i = 0; i < fixedBins.length; i++) {
+    const fx = fixedPts[i * 3], fy = fixedPts[i * 3 + 1], fz = fixedPts[i * 3 + 2];
+    const mx = m[0] * fx + m[1] * fy + m[2] * fz + m[3];
+    const my = m[4] * fx + m[5] * fy + m[6] * fz + m[7];
+    const mz = m[8] * fx + m[9] * fy + m[10] * fz + m[11];
+    const mv = sampleWorld(movingVol, mx, my, mz);
+    if (mv <= p2 || mv > maskMaxMoving) continue;
+    let mb = Math.floor((mv - p2) * invRange * (nBins - 1));
+    if (mb < 0) mb = 0;
+    if (mb >= nBins) mb = nBins - 1;
+    const fb = fixedBins[i];
+    hist[fb * nBins + mb] += 1;
+    hF[fb] += 1;
+    hM[mb] += 1;
+    count++;
+  }
+  if (count < 80) return 0;
+
+  let H_F = 0, H_M = 0, H_FM = 0;
+  for (let i = 0; i < nBins; i++) {
+    if (hF[i] > 0) { const p = hF[i] / count; H_F -= p * Math.log(p); }
+    if (hM[i] > 0) { const p = hM[i] / count; H_M -= p * Math.log(p); }
+  }
+  for (let i = 0; i < nBins * nBins; i++) {
+    if (hist[i] > 0) { const p = hist[i] / count; H_FM -= p * Math.log(p); }
+  }
+  return H_FM > 1e-8 ? (H_F + H_M) / H_FM : 0;
+}
+
+function sampleFixedGrid(vol, stepMm, roi, nBins) {
+  const pts = [];
+  const bins = [];
+  const p2 = Math.max(vol.p2, vol.min + (vol.max - vol.min) * 0.06);
+  const invRange = 1 / Math.max(1e-5, vol.p98 - p2);
+
+  for (let x = roi.xmin; x <= roi.xmax; x += stepMm) {
+    for (let y = roi.ymin; y <= roi.ymax; y += stepMm) {
+      for (let z = roi.zmin; z <= roi.zmax; z += stepMm) {
+        const v = sampleWorld(vol, x, y, z);
+        if (v <= p2) continue;
+        let b = Math.floor((v - p2) * invRange * (nBins - 1));
+        if (b < 0) b = 0;
+        if (b >= nBins) b = nBins - 1;
+        pts.push(x, y, z);
+        bins.push(b);
+      }
+    }
+  }
+  return { pts: new Float32Array(pts), bins: new Uint8Array(bins) };
+}
+
+function estimateCentroid(vol) {
+  const [nx, ny, nz] = vol.shape;
+  const step = Math.max(1, Math.floor(Math.max(nx, ny, nz) / 36));
+  const thr = vol.p2 + (vol.p98 - vol.p2) * 0.18;
+  const a = vol.affine;
+  let sx = 0, sy = 0, sz = 0, wSum = 0;
+  for (let x = 0; x < nx; x += step) {
+    for (let y = 0; y < ny; y += step) {
+      for (let z = 0; z < nz; z += step) {
+        const idx = vol.order === "F" ? (x + nx * (y + ny * z)) : (x * ny * nz + y * nz + z);
+        const v = vol.data[idx];
+        if (v > thr && v < 1800) {
+          const wx = a[0] * x + a[1] * y + a[2] * z + a[3];
+          const wy = a[4] * x + a[5] * y + a[6] * z + a[7];
+          const wz = a[8] * x + a[9] * y + a[10] * z + a[11];
+          sx += wx; sy += wy; sz += wz; wSum++;
+        }
+      }
+    }
+  }
+  return wSum > 0 ? [sx / wSum, sy / wSum, sz / wSum] : [0, 0, 0];
+}
+
+// ---- Stage 2: 6-DOF Rigid Co-Registration (Native Post-op CT/MRI -> Native Pre-op MRI) ----
+export async function coregisterCTtoMRI(ctVol, mriVol, brainShiftPass = true, onProgress = () => {}, modality = "ct") {
+  const t0 = performance.now();
+  const nBins = 24;
+  const maxMask = modality === "ct" ? 1800 : Infinity;
+  const label = modality === "ct" ? "CT" : "Post-op MRI";
+  const cMri = estimateCentroid(mriVol);
+  const cCt = estimateCentroid(ctVol);
+
+  const params = {
+    tx: cCt[0] - cMri[0],
+    ty: cCt[1] - cMri[1],
+    tz: cCt[2] - cMri[2],
+    rx: 0, ry: 0, rz: 0,
+  };
+
+  const fullRoi = {
+    xmin: cMri[0] - 68, xmax: cMri[0] + 68,
+    ymin: cMri[1] - 85, ymax: cMri[1] + 75,
+    zmin: cMri[2] - 58, zmax: cMri[2] + 68,
+  };
+  const coarse = sampleFixedGrid(mriVol, 8.0, fullRoi, nBins);
+  const nmiBefore = computeNMI(coarse.pts, coarse.bins, ctVol, buildAffineMat(params), nBins, maxMask);
+  let bestScore = nmiBefore;
+
+  const optimizePass = (grid, keys, stepSizes) => {
+    for (let s = 0; s < stepSizes.length; s++) {
+      for (const k of keys) {
+        const step = k.startsWith("t") ? stepSizes[s].t : stepSizes[s].r;
+        let improved = true;
+        let guard = 0;
+        while (improved && guard < 10) {
+          improved = false;
+          guard++;
+          for (const dir of [-1, 1]) {
+            params[k] += dir * step;
+            const sc = computeNMI(grid.pts, grid.bins, ctVol, buildAffineMat(params), nBins, maxMask);
+            if (sc > bestScore + 1e-5) {
+              bestScore = sc;
+              improved = true;
+              break;
+            } else {
+              params[k] -= dir * step;
+            }
+          }
+        }
+      }
+    }
+  };
+
+  onProgress(`Co-registering ${label} → Pre-op MRI (coarse 6-DOF)...`);
+  await new Promise((r) => setTimeout(r, 10));
+  optimizePass(coarse, ["tx", "ty", "tz", "rx", "ry", "rz"], [{ t: 5.0, r: 4.0 }, { t: 2.0, r: 2.0 }]);
+
+  onProgress(`Co-registering ${label} → Pre-op MRI (fine 6-DOF)...`);
+  await new Promise((r) => setTimeout(r, 10));
+  const fine = sampleFixedGrid(mriVol, 4.5, fullRoi, nBins);
+  bestScore = computeNMI(fine.pts, fine.bins, ctVol, buildAffineMat(params), nBins, maxMask);
+  optimizePass(fine, ["tx", "ty", "tz", "rx", "ry", "rz"], [{ t: 1.0, r: 1.0 }, { t: 0.4, r: 0.4 }]);
+
+  if (brainShiftPass) {
+    onProgress("Subcortical brain-shift refinement pass...");
+    await new Promise((r) => setTimeout(r, 10));
+    const subRoi = {
+      xmin: cMri[0] - 35, xmax: cMri[0] + 35,
+      ymin: cMri[1] - 38, ymax: cMri[1] + 24,
+      zmin: cMri[2] - 28, zmax: cMri[2] + 24,
+    };
+    const sub = sampleFixedGrid(mriVol, 3.2, subRoi, nBins);
+    bestScore = computeNMI(sub.pts, sub.bins, ctVol, buildAffineMat(params), nBins, maxMask);
+    optimizePass(sub, ["tx", "ty", "tz"], [{ t: 0.5, r: 0.3 }, { t: 0.25, r: 0.2 }]);
+  }
+
+  return {
+    params,
+    mriToCtMat: buildAffineMat(params),
+    nmiBefore: Math.round(nmiBefore * 1000) / 1000,
+    nmiAfter: Math.round(bestScore * 1000) / 1000,
+    elapsedMs: Math.round(performance.now() - t0),
+  };
+}
+
+// ---- Stage 3: Normalization (Native Pre-op MRI -> MNI152) + Real WebGPU SynthMorph ----
+let _cachedOrtSession = null;
+let _cachedOrtKey = "";
+
+export function sampleWarpField(warpField, wx, wy, wz) {
+  if (!warpField) return [0, 0, 0];
+  const N = warpField.N;
+  const sp = warpField.spacing;
+  const half = (N - 1) * 0.5;
+  const fx = (wx - warpField.center[0]) / sp + half;
+  const fy = (wy - warpField.center[1]) / sp + half;
+  const fz = (wz - warpField.center[2]) / sp + half;
+  if (fx <= 0 || fy <= 0 || fz <= 0 || fx >= N - 1 || fy >= N - 1 || fz >= N - 1) return [0, 0, 0];
+
+  const x0 = Math.floor(fx), y0 = Math.floor(fy), z0 = Math.floor(fz);
+  const tx = fx - x0, ty = fy - y0, tz = fz - z0;
+  const NN = N * N;
+  const i000 = x0 * NN + y0 * N + z0;
+
+  const interp = (arr) => {
+    const c00 = arr[i000] * (1 - tz) + arr[i000 + 1] * tz;
+    const c10 = arr[i000 + N] * (1 - tz) + arr[i000 + N + 1] * tz;
+    const c01 = arr[i000 + NN] * (1 - tz) + arr[i000 + NN + 1] * tz;
+    const c11 = arr[i000 + NN + N] * (1 - tz) + arr[i000 + NN + N + 1] * tz;
+    const c0 = c00 * (1 - ty) + c10 * ty;
+    const c1 = c01 * (1 - ty) + c11 * ty;
+    return c0 * (1 - tx) + c1 * tx;
+  };
+  return [interp(warpField.dx), interp(warpField.dy), interp(warpField.dz)];
+}
+
+function trilinearGrid3D(arr, N, x, y, z) {
+  const cx = x < 0 ? 0 : x > N - 1.001 ? N - 1.001 : x;
+  const cy = y < 0 ? 0 : y > N - 1.001 ? N - 1.001 : y;
+  const cz = z < 0 ? 0 : z > N - 1.001 ? N - 1.001 : z;
+  const x0 = Math.floor(cx), y0 = Math.floor(cy), z0 = Math.floor(cz);
+  const tx = cx - x0, ty = cy - y0, tz = cz - z0;
+  const NN = N * N;
+  const i000 = x0 * NN + y0 * N + z0;
+  const c00 = arr[i000] * (1 - tz) + arr[i000 + 1] * tz;
+  const c10 = arr[i000 + N] * (1 - tz) + arr[i000 + N + 1] * tz;
+  const c01 = arr[i000 + NN] * (1 - tz) + arr[i000 + NN + 1] * tz;
+  const c11 = arr[i000 + NN + N] * (1 - tz) + arr[i000 + NN + N + 1] * tz;
+  const c0 = c00 * (1 - ty) + c10 * ty;
+  const c1 = c01 * (1 - ty) + c11 * ty;
+  return c0 * (1 - tx) + c1 * tx;
+}
+
+// 5-step Scaling-and-Squaring integration of stationary velocity field -> diffeomorphic displacement field
+function integrateSVF(v0, v1, v2, N, steps = 5) {
+  const nVox = N * N * N;
+  const scale = 1 / (1 << steps);
+  let u0 = new Float32Array(nVox);
+  let u1 = new Float32Array(nVox);
+  let u2 = new Float32Array(nVox);
+  for (let i = 0; i < nVox; i++) {
+    u0[i] = v0[i] * scale;
+    u1[i] = v1[i] * scale;
+    u2[i] = v2[i] * scale;
+  }
+  const NN = N * N;
+  for (let s = 0; s < steps; s++) {
+    const n0 = new Float32Array(nVox);
+    const n1 = new Float32Array(nVox);
+    const n2 = new Float32Array(nVox);
+    for (let i0 = 0; i0 < N; i0++) {
+      for (let i1 = 0; i1 < N; i1++) {
+        const base = i0 * NN + i1 * N;
+        for (let i2 = 0; i2 < N; i2++) {
+          const idx = base + i2;
+          const p0 = i0 + u0[idx];
+          const p1 = i1 + u1[idx];
+          const p2 = i2 + u2[idx];
+          n0[idx] = u0[idx] + trilinearGrid3D(u0, N, p0, p1, p2);
+          n1[idx] = u1[idx] + trilinearGrid3D(u1, N, p0, p1, p2);
+          n2[idx] = u2[idx] + trilinearGrid3D(u2, N, p0, p1, p2);
+        }
+      }
+    }
+    u0 = n0; u1 = n1; u2 = n2;
+  }
+  return [u0, u1, u2];
+}
+
+async function runSynthMorphWebGPU(mriVol, mniRefVol, affineMniToNative, onnxBuffer, onProgress = () => {}) {
+  const t0 = performance.now();
+  onProgress("Initializing ONNX Runtime WebGPU for SynthMorph...");
+  const ort = await import("https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.mjs");
+
+  // Choose grid size N (48 = 96mm subcortical cube fits guaranteed 128MB WebGPU limit; 64 = 128mm cube if GPU allows >=268MB)
+  let epList = ["wasm"];
+  let epUsed = "WASM";
+  let N = 48;
+  if (typeof navigator !== "undefined" && navigator.gpu) {
+    try {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (adapter) {
+        epList = ["webgpu", "wasm"];
+        epUsed = "WebGPU";
+        if (adapter.limits && adapter.limits.maxStorageBufferBindingSize >= 280 * 1024 * 1024) {
+          N = 64;
+        }
+      }
+    } catch (_) {}
+  }
+
+  const cacheKey = `${onnxBuffer.byteLength}_${epUsed}`;
+  let session = _cachedOrtSession;
+  if (!session || _cachedOrtKey !== cacheKey) {
+    onProgress(`Compiling SynthMorph FP16 graph on ${epUsed} (${N}³ @ 2 mm)...`);
+    await new Promise((r) => setTimeout(r, 15));
+    try {
+      session = await ort.InferenceSession.create(new Uint8Array(onnxBuffer), {
+        executionProviders: epList,
+      });
+    } catch (webgpuErr) {
+      if (epUsed === "WebGPU") {
+        console.warn("WebGPU EP failed, falling back to WASM:", webgpuErr);
+        epUsed = "WASM";
+        N = 48;
+        session = await ort.InferenceSession.create(new Uint8Array(onnxBuffer), {
+          executionProviders: ["wasm"],
+        });
+      } else {
+        throw webgpuErr;
+      }
+    }
+    _cachedOrtSession = session;
+    _cachedOrtKey = `${onnxBuffer.byteLength}_${epUsed}`;
+  }
+
+  // Sample fixed (MNI152) and affine-prealigned moving (Pre-op MRI) on N^3 LIA 2mm grid centered on cerebellum & brainstem (0, -44, -22)
+  onProgress(`Sampling ${N}³ 2 mm LIA cerebellar volumes for SynthMorph (${epUsed})...`);
+  await new Promise((r) => setTimeout(r, 10));
+  const sp = 2.0;
+  const center = [0, -44, -22];
+  const half = (N - 1) * 0.5;
+  const nVox = N * N * N;
+  const NN = N * N;
+  const movArr = new Float32Array(nVox);
+  const fixArr = new Float32Array(nVox);
+  const m = affineMniToNative;
+
+  let movMin = Infinity, movMax = -Infinity;
+  let fixMin = Infinity, fixMax = -Infinity;
+
+  // LIA voxel indices: i0 = L (-X), i1 = I (-Z), i2 = A (+Y)
+  for (let i0 = 0; i0 < N; i0++) {
+    const wx = center[0] + (half - i0) * sp;
+    for (let i1 = 0; i1 < N; i1++) {
+      const wz = center[2] + (half - i1) * sp;
+      const base = i0 * NN + i1 * N;
+      for (let i2 = 0; i2 < N; i2++) {
+        const wy = center[1] + (i2 - half) * sp;
+        const idx = base + i2;
+        const fv = sampleWorld(mniRefVol, wx, wy, wz);
+        const mx = m[0] * wx + m[1] * wy + m[2] * wz + m[3];
+        const my = m[4] * wx + m[5] * wy + m[6] * wz + m[7];
+        const mz = m[8] * wx + m[9] * wy + m[10] * wz + m[11];
+        const mv = sampleWorld(mriVol, mx, my, mz);
+        fixArr[idx] = fv;
+        movArr[idx] = mv;
+        if (fv < fixMin) fixMin = fv;
+        if (fv > fixMax) fixMax = fv;
+        if (mv < movMin) movMin = mv;
+        if (mv > movMax) movMax = mv;
+      }
+    }
+  }
+
+  const fixInv = 1 / Math.max(1e-5, fixMax - fixMin);
+  const movInv = 1 / Math.max(1e-5, movMax - movMin);
+  const inpFw = new Float32Array(2 * nVox);
+  const inpBw = new Float32Array(2 * nVox);
+  for (let i = 0; i < nVox; i++) {
+    const fn = (fixArr[i] - fixMin) * fixInv;
+    const mn = (movArr[i] - movMin) * movInv;
+    inpFw[i] = mn;
+    inpFw[nVox + i] = fn;
+    inpBw[i] = fn;
+    inpBw[nVox + i] = mn;
+  }
+
+  const inName = session.inputNames[0] || "images";
+  const outName = session.outputNames[0] || "svf";
+
+  onProgress(`Running SynthMorph ${epUsed} forward pass (1/2)...`);
+  await new Promise((r) => setTimeout(r, 10));
+  const resFw = await session.run({ [inName]: new ort.Tensor("float32", inpFw, [1, 2, N, N, N]) });
+  const svfFw = resFw[outName].data;
+
+  onProgress(`Running SynthMorph ${epUsed} symmetric pass (2/2)...`);
+  await new Promise((r) => setTimeout(r, 10));
+  const resBw = await session.run({ [inName]: new ort.Tensor("float32", inpBw, [1, 2, N, N, N]) });
+  const svfBw = resBw[outName].data;
+
+  // Antisymmetric SVF: 0.5 * (svf(mov, fix) - svf(fix, mov))
+  const v0 = new Float32Array(nVox);
+  const v1 = new Float32Array(nVox);
+  const v2 = new Float32Array(nVox);
+  for (let i = 0; i < nVox; i++) {
+    v0[i] = 0.5 * (svfFw[i] - svfBw[i]);
+    v1[i] = 0.5 * (svfFw[nVox + i] - svfBw[nVox + i]);
+    v2[i] = 0.5 * (svfFw[2 * nVox + i] - svfBw[2 * nVox + i]);
+  }
+
+  onProgress("Integrating diffeomorphic velocity field (Scaling & Squaring)...");
+  await new Promise((r) => setTimeout(r, 10));
+  const [dL, dI, dA] = integrateSVF(v0, v1, v2, N, 5);
+
+  // Convert LIA voxel displacements -> RAS-ordered (ix, iy, iz) displacement field in mm with 3-voxel edge taper
+  const dx = new Float32Array(nVox);
+  const dy = new Float32Array(nVox);
+  const dz = new Float32Array(nVox);
+  const clampMm = 16.0;
+  let maxDispMm = 0;
+  let subSum = 0, subCnt = 0;
+
+  for (let i0 = 0; i0 < N; i0++) {
+    const ix = N - 1 - i0;
+    const tx = Math.min(1, Math.min(i0, N - 1 - i0) / 3);
+    for (let i1 = 0; i1 < N; i1++) {
+      const iz = N - 1 - i1;
+      const tz = Math.min(1, Math.min(i1, N - 1 - i1) / 3);
+      const baseLia = i0 * NN + i1 * N;
+      for (let i2 = 0; i2 < N; i2++) {
+        const iy = i2;
+        const ty = Math.min(1, Math.min(i2, N - 1 - i2) / 3);
+        const taper = tx * ty * tz;
+        const liaIdx = baseLia + i2;
+        const rasIdx = ix * NN + iy * N + iz;
+
+        const vx = Math.max(-clampMm, Math.min(clampMm, -sp * dL[liaIdx])) * taper;
+        const vy = Math.max(-clampMm, Math.min(clampMm, sp * dA[liaIdx])) * taper;
+        const vz = Math.max(-clampMm, Math.min(clampMm, -sp * dI[liaIdx])) * taper;
+        dx[rasIdx] = vx;
+        dy[rasIdx] = vy;
+        dz[rasIdx] = vz;
+
+        const mag = Math.hypot(vx, vy, vz);
+        if (mag > maxDispMm) maxDispMm = mag;
+        if (Math.abs(ix - half) <= 12 && Math.abs(iy - half) <= 12 && Math.abs(iz - half) <= 12) {
+          subSum += mag;
+          subCnt++;
+        }
+      }
+    }
+  }
+
+  return {
+    warpField: { dx, dy, dz, N, center, spacing: sp },
+    gridSize: N,
+    epUsed,
+    maxDispMm: Math.round(maxDispMm * 10) / 10,
+    meanSubcortexDispMm: Math.round((subSum / Math.max(1, subCnt)) * 100) / 100,
+    elapsedMs: Math.round(performance.now() - t0),
+  };
+}
+
+function computeNMIWithWarp(fixedPts, fixedBins, movingVol, fixedToMovingMat, warpField, nBins) {
+  const hist = new Float64Array(nBins * nBins);
+  const hF = new Float64Array(nBins);
+  const hM = new Float64Array(nBins);
+  const m = fixedToMovingMat;
+  const p2 = movingVol.p2;
+  const invRange = 1 / Math.max(1e-5, movingVol.p98 - p2);
+  let count = 0;
+
+  for (let i = 0; i < fixedBins.length; i++) {
+    let fx = fixedPts[i * 3], fy = fixedPts[i * 3 + 1], fz = fixedPts[i * 3 + 2];
+    if (warpField) {
+      const [dx, dy, dz] = sampleWarpField(warpField, fx, fy, fz);
+      fx += dx; fy += dy; fz += dz;
+    }
+    const mx = m[0] * fx + m[1] * fy + m[2] * fz + m[3];
+    const my = m[4] * fx + m[5] * fy + m[6] * fz + m[7];
+    const mz = m[8] * fx + m[9] * fy + m[10] * fz + m[11];
+    const mv = sampleWorld(movingVol, mx, my, mz);
+    if (mv <= p2) continue;
+    let mb = Math.floor((mv - p2) * invRange * (nBins - 1));
+    if (mb < 0) mb = 0;
+    if (mb >= nBins) mb = nBins - 1;
+    const fb = fixedBins[i];
+    hist[fb * nBins + mb] += 1;
+    hF[fb] += 1;
+    hM[mb] += 1;
+    count++;
+  }
+  if (count < 80) return 0;
+  let H_F = 0, H_M = 0, H_FM = 0;
+  for (let i = 0; i < nBins; i++) {
+    if (hF[i] > 0) { const p = hF[i] / count; H_F -= p * Math.log(p); }
+    if (hM[i] > 0) { const p = hM[i] / count; H_M -= p * Math.log(p); }
+  }
+  for (let i = 0; i < nBins * nBins; i++) {
+    if (hist[i] > 0) { const p = hist[i] / count; H_FM -= p * Math.log(p); }
+  }
+  return H_FM > 1e-8 ? (H_F + H_M) / H_FM : 0;
+}
+
+export async function normalizeMRItoMNI(mriVol, mniRefVol, options = {}, onProgress = () => {}) {
+  const t0 = performance.now();
+  const nBins = 24;
+
+  const cMni = estimateCentroid(mniRefVol);
+  const cMri = estimateCentroid(mriVol);
+  const params = {
+    tx: cMri[0] - cMni[0],
+    ty: cMri[1] - cMni[1],
+    tz: cMri[2] - cMni[2],
+    rx: 0, ry: 0, rz: 0,
+    sx: 1, sy: 1, sz: 1,
+    shxy: 0, shxz: 0, shyz: 0,
+  };
+
+  const wholeRoi = { xmin: -68, xmax: 68, ymin: -96, ymax: 70, zmin: -56, zmax: 76 };
+  const coarse = sampleFixedGrid(mniRefVol, 8.5, wholeRoi, nBins);
+  const nmiBefore = computeNMI(coarse.pts, coarse.bins, mriVol, buildAffineMat(params), nBins);
+  let bestScore = nmiBefore;
+
+  const opt = (grid, keys, steps) => {
+    for (const st of steps) {
+      for (const k of keys) {
+        const delta = k.startsWith("t") ? st.t : k.startsWith("r") ? st.r : st.s;
+        let improved = true;
+        let guard = 0;
+        while (improved && guard < 10) {
+          improved = false;
+          guard++;
+          for (const dir of [-1, 1]) {
+            params[k] += dir * delta;
+            const sc = computeNMI(grid.pts, grid.bins, mriVol, buildAffineMat(params), nBins);
+            if (sc > bestScore + 1e-5) {
+              bestScore = sc;
+              improved = true;
+              break;
+            } else {
+              params[k] -= dir * delta;
+            }
+          }
+        }
+      }
+    }
+  };
+
+  onProgress("Normalizing MRI → MNI152 (Stage 1: 6-DOF Rigid)...");
+  await new Promise((r) => setTimeout(r, 10));
+  opt(coarse, ["tx", "ty", "tz", "rx", "ry", "rz"], [{ t: 6.0, r: 4.5, s: 0.04 }, { t: 2.5, r: 2.0, s: 0.02 }]);
+
+  onProgress("Normalizing MRI → MNI152 (Stage 2: 12-DOF Affine)...");
+  await new Promise((r) => setTimeout(r, 10));
+  const mid = sampleFixedGrid(mniRefVol, 5.5, wholeRoi, nBins);
+  bestScore = computeNMI(mid.pts, mid.bins, mriVol, buildAffineMat(params), nBins);
+  opt(mid, ["tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"], [{ t: 1.5, r: 1.2, s: 0.025 }, { t: 0.6, r: 0.5, s: 0.01 }]);
+
+  onProgress("Normalizing MRI → MNI152 (Stage 3: Infratentorial & Cerebellar ROI Refinement)...");
+  await new Promise((r) => setTimeout(r, 10));
+  const subRoi = { xmin: -48, xmax: 48, ymin: -84, ymax: 10, zmin: -56, zmax: 16 };
+  const sub = sampleFixedGrid(mniRefVol, 3.2, subRoi, nBins);
+  bestScore = computeNMI(sub.pts, sub.bins, mriVol, buildAffineMat(params), nBins);
+  opt(sub, ["tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"], [{ t: 0.5, r: 0.4, s: 0.01 }, { t: 0.2, r: 0.2, s: 0.005 }]);
+
+  const affineMat = buildAffineMat(params);
+  let warpField = null;
+  let engine = "Multi-Resolution Subcortical 12-DOF";
+  let synthStats = null;
+
+  if (options.onnxModelBuffer) {
+    try {
+      const sm = await runSynthMorphWebGPU(mriVol, mniRefVol, affineMat, options.onnxModelBuffer, onProgress);
+      warpField = sm.warpField;
+      synthStats = {
+        epUsed: sm.epUsed,
+        gridSize: sm.gridSize,
+        maxDispMm: sm.maxDispMm,
+        meanSubcortexDispMm: sm.meanSubcortexDispMm,
+        elapsedMs: sm.elapsedMs,
+      };
+      const warpedNmi = computeNMIWithWarp(sub.pts, sub.bins, mriVol, affineMat, warpField, nBins);
+      if (warpedNmi > 0) bestScore = warpedNmi;
+      engine = `SynthMorph FP16 (${sm.epUsed}, ${sm.gridSize}³, Δ̄=${sm.meanSubcortexDispMm}mm)`;
+    } catch (err) {
+      console.warn("SynthMorph WebGPU/WASM failed, keeping 12-DOF Subcortical:", err);
+      onProgress(`SynthMorph fallback to 12-DOF (${err.message})`);
+      engine = "12-DOF Subcortical (SynthMorph fallback)";
+    }
+  }
+
+  return {
+    params,
+    mniToNativeMriMat: affineMat,
+    warpField,
+    synthStats,
+    nmiBefore: Math.round(nmiBefore * 1000) / 1000,
+    nmiAfter: Math.round(bestScore * 1000) / 1000,
+    engine,
+    elapsedMs: Math.round(performance.now() - t0),
+  };
+}
+
+// ---- Stage 4: Resample Warped Patient Volume to FOCUS Subcortical Grid (with SynthMorph Warp + Mini-WarpDrive Nudge) ----
+export function resampleToSubcortexGrid(srcVol, mniToSrcMat, gridMeta, warpNudge, isCT = false, warpField = null) {
+  const [nx, ny, nz] = gridMeta.shape;
+  const [sx, sy, sz] = gridMeta.spacing;
+  const [ox, oy, oz] = gridMeta.origin;
+  const out = new Uint8Array(nx * ny * nz);
+  const m = mniToSrcMat;
+
+  const hasNudge = warpNudge && (Math.abs(warpNudge.dx) > 0.01 || Math.abs(warpNudge.dy) > 0.01 || Math.abs(warpNudge.dz) > 0.01);
+  const invTwoSig2 = hasNudge ? 1 / (2 * Math.max(4, warpNudge.sigma) ** 2) : 0;
+
+  const pLo = isCT ? -200 : srcVol.p2;
+  const pHi = isCT ? 2200 : srcVol.p98;
+  const scale = 255 / Math.max(1e-5, pHi - pLo);
+
+  const nyz = ny * nz;
+  // Subsample stride 2 in X/Y/Z for ultra-fast interactive resampling (<60ms) then nearest fill
+  const st = 2;
+  for (let ix = 0; ix < nx; ix += st) {
+    const x0 = ox + ix * sx;
+    for (let iy = 0; iy < ny; iy += st) {
+      const y0 = oy + iy * sy;
+      for (let iz = 0; iz < nz; iz += st) {
+        const z0 = oz + iz * sz;
+        let wx = x0, wy = y0, wz = z0;
+        if (warpField) {
+          const [wdx, wdy, wdz] = sampleWarpField(warpField, wx, wy, wz);
+          wx += wdx; wy += wdy; wz += wdz;
+        }
+        if (hasNudge) {
+          const d2 = (wx - warpNudge.cx) ** 2 + (wy - warpNudge.cy) ** 2 + (wz - warpNudge.cz) ** 2;
+          const w = Math.exp(-d2 * invTwoSig2);
+          wx -= warpNudge.dx * w;
+          wy -= warpNudge.dy * w;
+          wz -= warpNudge.dz * w;
+        }
+        const tx = m[0] * wx + m[1] * wy + m[2] * wz + m[3];
+        const ty = m[4] * wx + m[5] * wy + m[6] * wz + m[7];
+        const tz = m[8] * wx + m[9] * wy + m[10] * wz + m[11];
+        const v = sampleWorld(srcVol, tx, ty, tz);
+        let u8 = Math.round((v - pLo) * scale);
+        if (u8 < 0) u8 = 0;
+        if (u8 > 255) u8 = 255;
+
+        for (let a = 0; a < st && ix + a < nx; a++) {
+          for (let b = 0; b < st && iy + b < ny; b++) {
+            for (let c = 0; c < st && iz + c < nz; c++) {
+              out[(ix + a) * nyz + (iy + b) * nz + (iz + c)] = u8;
+            }
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// ---- Stage 5: Automatic 3D DBS Lead & Tip Reconstruction from Warped Post-op CT (Weighted PCA) ----
+function fitLeadPCA(points) {
+  // points: array of [x, y, z, weight]
+  if (points.length < 8) return null;
+  let wSum = 0, mx = 0, my = 0, mz = 0;
+  for (const p of points) {
+    mx += p[0] * p[3]; my += p[1] * p[3]; mz += p[2] * p[3]; wSum += p[3];
+  }
+  mx /= wSum; my /= wSum; mz /= wSum;
+
+  // 3x3 weighted covariance matrix
+  let cxx = 0, cxy = 0, cxz = 0, cyy = 0, cyz = 0, czz = 0;
+  for (const p of points) {
+    const dx = p[0] - mx, dy = p[1] - my, dz = p[2] - mz, w = p[3];
+    cxx += w * dx * dx; cxy += w * dx * dy; cxz += w * dx * dz;
+    cyy += w * dy * dy; cyz += w * dy * dz; czz += w * dz * dz;
+  }
+
+  // Power iteration for principal eigenvector (shaft direction)
+  let vx = 0, vy = 0.4, vz = 0.9;
+  for (let it = 0; it < 25; it++) {
+    const nx = cxx * vx + cxy * vy + cxz * vz;
+    const ny = cxy * vx + cyy * vy + cyz * vz;
+    const nz = cxz * vx + cyz * vy + czz * vz;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    vx = nx / len; vy = ny / len; vz = nz / len;
+  }
+  if (vz < 0) { vx = -vx; vy = -vy; vz = -vz; } // Orient superiorly
+
+  // Project points onto principal axis to locate distal tip (3rd percentile along axis)
+  const projs = points.map((p) => (p[0] - mx) * vx + (p[1] - my) * vy + (p[2] - mz) * vz);
+  projs.sort((a, b) => a - b);
+  const tMin = projs[Math.floor(projs.length * 0.03)];
+  const tip = [
+    Math.round((mx + vx * tMin) * 10) / 10,
+    Math.round((my + vy * tMin) * 10) / 10,
+    Math.round((mz + vz * tMin) * 10) / 10,
+  ];
+
+  // Convert unit direction (vx, vy, vz) -> (ringDeg, arcDeg) matching leadBasis()
+  const arcDeg = Math.round((Math.asin(Math.max(-1, Math.min(1, vx))) * 180) / Math.PI);
+  const ringDeg = Math.round((Math.atan2(vz, vy) * 180) / Math.PI);
+
+  return {
+    tip,
+    ringDeg: Math.max(25, Math.min(90, ringDeg)),
+    arcDeg: Math.max(-40, Math.min(40, arcDeg)),
+    nVoxels: points.length,
+  };
+}
+
+export function reconstructLeadsFromCT(ctVol, mniToCtMat, warpNudge, huThreshold = 1800, warpField = null) {
+  const leftPts = [];
+  const rightPts = [];
+  const allVisPts = [];
+  const m = mniToCtMat;
+  const hasNudge = warpNudge && (Math.abs(warpNudge.dx) > 0.01 || Math.abs(warpNudge.dy) > 0.01 || Math.abs(warpNudge.dz) > 0.01);
+  const invTwoSig2 = hasNudge ? 1 / (2 * Math.max(4, warpNudge.sigma) ** 2) : 0;
+
+  // Scan intracranial subcortical ROI at 0.8 mm step
+  const step = 0.9;
+  for (let x = -32; x <= 32; x += step) {
+    for (let y = -74; y <= 14; y += step) {
+      for (let z = -48; z <= 22; z += step) {
+        let wx = x, wy = y, wz = z;
+        if (warpField) {
+          const [wdx, wdy, wdz] = sampleWarpField(warpField, wx, wy, wz);
+          wx += wdx; wy += wdy; wz += wdz;
+        }
+        if (hasNudge) {
+          const d2 = (wx - warpNudge.cx) ** 2 + (wy - warpNudge.cy) ** 2 + (wz - warpNudge.cz) ** 2;
+          const w = Math.exp(-d2 * invTwoSig2);
+          wx -= warpNudge.dx * w;
+          wy -= warpNudge.dy * w;
+          wz -= warpNudge.dz * w;
+        }
+        const tx = m[0] * wx + m[1] * wy + m[2] * wz + m[3];
+        const ty = m[4] * wx + m[5] * wy + m[6] * wz + m[7];
+        const tz = m[8] * wx + m[9] * wy + m[10] * wz + m[11];
+        const hu = sampleWorld(ctVol, tx, ty, tz);
+        if (hu >= huThreshold) {
+          const weight = hu - huThreshold + 100;
+          if (x < -2) leftPts.push([x, y, z, weight]);
+          else if (x > 2) rightPts.push([x, y, z, weight]);
+          allVisPts.push(x, y, z);
+        }
+      }
+    }
+  }
+
+  return {
+    left: fitLeadPCA(leftPts),
+    right: fitLeadPCA(rightPts),
+    artifactPoints: new Float32Array(allVisPts),
+    leftCount: leftPts.length,
+    rightCount: rightPts.length,
+    modality: "ct",
+  };
+}
+
+// ---- Stage 5b: Automatic 3D DBS Lead Reconstruction from Post-op MRI (Dark Susceptibility Void) ----
+export function reconstructLeadsFromPostopMRI(postMriVol, preMriVol, mniToPostMat, mniToPreMat, warpNudge, voidCutoff = 0.25, warpField = null) {
+  const leftPts = [];
+  const rightPts = [];
+  const allVisPts = [];
+  const mp = mniToPostMat;
+  const mpre = mniToPreMat;
+  const hasNudge = warpNudge && (Math.abs(warpNudge.dx) > 0.01 || Math.abs(warpNudge.dy) > 0.01 || Math.abs(warpNudge.dz) > 0.01);
+  const invTwoSig2 = hasNudge ? 1 / (2 * Math.max(4, warpNudge.sigma) ** 2) : 0;
+
+  const postLo = postMriVol.p2;
+  const postInv = 1 / Math.max(1e-5, postMriVol.p98 - postLo);
+  const hasPre = Boolean(preMriVol && mpre);
+  const preLo = hasPre ? preMriVol.p2 : 0;
+  const preInv = hasPre ? 1 / Math.max(1e-5, preMriVol.p98 - preLo) : 1;
+
+  const step = 0.9;
+  for (let x = -32; x <= 32; x += step) {
+    for (let y = -74; y <= 14; y += step) {
+      for (let z = -48; z <= 22; z += step) {
+        let wx = x, wy = y, wz = z;
+        if (warpField) {
+          const [wdx, wdy, wdz] = sampleWarpField(warpField, wx, wy, wz);
+          wx += wdx; wy += wdy; wz += wdz;
+        }
+        if (hasNudge) {
+          const d2 = (wx - warpNudge.cx) ** 2 + (wy - warpNudge.cy) ** 2 + (wz - warpNudge.cz) ** 2;
+          const w = Math.exp(-d2 * invTwoSig2);
+          wx -= warpNudge.dx * w;
+          wy -= warpNudge.dy * w;
+          wz -= warpNudge.dz * w;
+        }
+        const px = mp[0] * wx + mp[1] * wy + mp[2] * wz + mp[3];
+        const py = mp[4] * wx + mp[5] * wy + mp[6] * wz + mp[7];
+        const pz = mp[8] * wx + mp[9] * wy + mp[10] * wz + mp[11];
+        const postNorm = Math.max(0, Math.min(1, (sampleWorld(postMriVol, px, py, pz) - postLo) * postInv));
+        if (postNorm > voidCutoff) continue;
+
+        let weight = voidCutoff - postNorm + 0.05;
+        if (hasPre) {
+          const rx = mpre[0] * wx + mpre[1] * wy + mpre[2] * wz + mpre[3];
+          const ry = mpre[4] * wx + mpre[5] * wy + mpre[6] * wz + mpre[7];
+          const rz = mpre[8] * wx + mpre[9] * wy + mpre[10] * wz + mpre[11];
+          const preNorm = Math.max(0, Math.min(1, (sampleWorld(preMriVol, rx, ry, rz) - preLo) * preInv));
+          // Exclude CSF/ventricles/background that were already dark on Pre-op MRI
+          if (preNorm < 0.28 || (preNorm - postNorm) < 0.25) continue;
+          weight = preNorm - postNorm;
+        }
+
+        if (x < -2) leftPts.push([x, y, z, weight]);
+        else if (x > 2) rightPts.push([x, y, z, weight]);
+        allVisPts.push(x, y, z);
+      }
+    }
+  }
+
+  return {
+    left: fitLeadPCA(leftPts),
+    right: fitLeadPCA(rightPts),
+    artifactPoints: new Float32Array(allVisPts),
+    leftCount: leftPts.length,
+    rightCount: rightPts.length,
+    modality: "mri",
+  };
+}
+
+// ---- Stage 6: Directional DBS Lead Orientation Estimation (CT DiODe v2, CT COM, Dual-Plane X-Ray) ----
+export const LEAD_MARKER_SPECS = {
+  "Boston Vercise Cartesia (1-3-3-1)": { directional: true, markerDistMm: 10.75, label: "Radiopaque C-band (10.75 mm from tip, aligned to C1a/C2a)" },
+  "Abbott Infinity 6172 (1-3-3-1)": { directional: true, markerDistMm: 10.5, label: "Radiopaque B-marker (10.5 mm from tip, aligned to Seg A)" },
+  "Medtronic SenSight B33005 (1-3-3-1)": { directional: true, markerDistMm: 10.25, label: "Dual-window radiopaque marker (10.25 mm from tip, aligned to Seg A)" },
+  "Medtronic 3389 (Ring 1-1-1-1)": { directional: false, markerDistMm: 0, label: "Omnidirectional ring lead (no orientation marker)" },
+  "Medtronic 3387 (Ring 1-1-1-1)": { directional: false, markerDistMm: 0, label: "Omnidirectional ring lead (no orientation marker)" },
+};
+
+// Exact match to Three.js Quaternion.setFromUnitVectors((0,1,0), dir) so rotDeg=0 aligns with Segment A (u0)
+export function leadOrthonormalBasis(ringDeg, arcDeg) {
+  const r = (ringDeg * Math.PI) / 180;
+  const a = (arcDeg * Math.PI) / 180;
+  let dx = Math.sin(a), dy = Math.cos(r) * Math.cos(a), dz = Math.sin(r) * Math.cos(a);
+  const dLen = Math.hypot(dx, dy, dz) || 1;
+  dx /= dLen; dy /= dLen; dz /= dLen;
+
+  // Quaternion from (0,1,0) -> (dx,dy,dz)
+  let qx, qy, qz, qw;
+  const dot = dy;
+  if (dot < -0.999999) {
+    qx = 1; qy = 0; qz = 0; qw = 0;
+  } else {
+    qx = dz; qy = 0; qz = -dx; qw = 1 + dot;
+    const ql = Math.hypot(qx, qy, qz, qw) || 1;
+    qx /= ql; qy /= ql; qz /= ql; qw /= ql;
+  }
+
+  const rotVec = (vx, vy, vz) => {
+    const tx = 2 * (qy * vz - qz * vy);
+    const ty = 2 * (qz * vx - qx * vz);
+    const tz = 2 * (qx * vy - qy * vx);
+    return [
+      vx + qw * tx + (qy * tz - qz * ty),
+      vy + qw * ty + (qz * tx - qx * tz),
+      vz + qw * tz + (qx * ty - qy * tx),
+    ];
+  };
+
+  // u0 = local Z (Segment A at rotDeg=0), v0 = local X (Segment A at rotDeg=+90)
+  return { dir: [dx, dy, dz], u0: rotVec(0, 0, 1), v0: rotVec(1, 0, 0) };
+}
+
+function wrapDeg180(deg) {
+  return ((((deg + 180) % 360) + 360) % 360) - 180;
+}
+
+export function estimateLeadOrientationCT(ctVol, mniToCtMat, lead, options = {}) {
+  if (!ctVol || !lead) throw new Error("Post-op CT volume and lead are required.");
+  const spec = LEAD_MARKER_SPECS[lead.model] || LEAD_MARKER_SPECS["Boston Vercise Cartesia (1-3-3-1)"];
+  const method = options.method || "diode_v2"; // "diode_v2" | "com"
+  const warpNudge = options.warpNudge || null;
+  const warpField = options.warpField || null;
+  const markerDist = Number.isFinite(options.markerDistMm) ? options.markerDistMm : (spec.markerDistMm || 10.75);
+
+  const { dir, u0, v0 } = leadOrthonormalBasis(lead.ringDeg, lead.arcDeg);
+  const m = mniToCtMat;
+  const hasNudge = warpNudge && (Math.abs(warpNudge.dx) > 0.01 || Math.abs(warpNudge.dy) > 0.01 || Math.abs(warpNudge.dz) > 0.01);
+  const invTwoSig2 = hasNudge ? 1 / (2 * Math.max(4, warpNudge.sigma) ** 2) : 0;
+
+  const sampleMniCT = (x, y, z) => {
+    let wx = x, wy = y, wz = z;
+    if (warpField) {
+      const [wdx, wdy, wdz] = sampleWarpField(warpField, wx, wy, wz);
+      wx += wdx; wy += wdy; wz += wdz;
+    }
+    if (hasNudge) {
+      const d2 = (wx - warpNudge.cx) ** 2 + (wy - warpNudge.cy) ** 2 + (wz - warpNudge.cz) ** 2;
+      const w = Math.exp(-d2 * invTwoSig2);
+      wx -= warpNudge.dx * w; wy -= warpNudge.dy * w; wz -= warpNudge.dz * w;
+    }
+    const tx = m[0] * wx + m[1] * wy + m[2] * wz + m[3];
+    const ty = m[4] * wx + m[5] * wy + m[6] * wz + m[7];
+    const tz = m[8] * wx + m[9] * wy + m[10] * wz + m[11];
+    return sampleWorld(ctVol, tx, ty, tz);
+  };
+
+  // Polar angle of lead relative to CT Z-axis (critical DiODe reliability metric)
+  const ctZ = [
+    m[0] * dir[0] + m[1] * dir[1] + m[2] * dir[2],
+    m[4] * dir[0] + m[5] * dir[1] + m[6] * dir[2],
+    m[8] * dir[0] + m[9] * dir[1] + m[10] * dir[2],
+  ];
+  const ctLen = Math.hypot(ctZ[0], ctZ[1], ctZ[2]) || 1;
+  const polarAngleDeg = Math.round((Math.acos(Math.min(1, Math.abs(ctZ[2] / ctLen))) * 180) / Math.PI * 10) / 10;
+  const polarQuality = polarAngleDeg <= 35 ? "optimal" : polarAngleDeg <= 55 ? "moderate" : "low";
+
+  // Marker center in MNI, refined by re-centering on the symmetric metallic shaft (4 mm above marker)
+  let mc = [
+    lead.tip[0] + dir[0] * markerDist,
+    lead.tip[1] + dir[1] * markerDist,
+    lead.tip[2] + dir[2] * markerDist,
+  ];
+  const refCenter = [
+    lead.tip[0] + dir[0] * (markerDist + 4.5),
+    lead.tip[1] + dir[1] * (markerDist + 4.5),
+    lead.tip[2] + dir[2] * (markerDist + 4.5),
+  ];
+  let su = 0, sv = 0, sw = 0;
+  for (let du = -2.4; du <= 2.4; du += 0.3) {
+    for (let dv = -2.4; dv <= 2.4; dv += 0.3) {
+      const hu = sampleMniCT(
+        refCenter[0] + du * u0[0] + dv * v0[0],
+        refCenter[1] + du * u0[1] + dv * v0[1],
+        refCenter[2] + du * u0[2] + dv * v0[2]
+      );
+      if (hu > 1200) {
+        const w = hu - 1200;
+        su += du * w; sv += dv * w; sw += w;
+      }
+    }
+  }
+  if (sw > 0) {
+    const offU = su / sw, offV = sv / sw;
+    mc = [
+      mc[0] + offU * u0[0] + offV * v0[0],
+      mc[1] + offU * u0[1] + offV * v0[1],
+      mc[2] + offU * u0[2] + offV * v0[2],
+    ];
+  }
+
+  // Sample 64x64 perpendicular CT slice (12 x 12 mm) centered on marker
+  const S = 64;
+  const fov = 12.0;
+  const halfFov = fov * 0.5;
+  const sliceRaw = new Float32Array(S * S);
+  let sMin = Infinity, sMax = -Infinity;
+  for (let iy = 0; iy < S; iy++) {
+    // Top of canvas = +u0 (0 deg / Segment A), Right = +v0 (+90 deg)
+    const uCoord = halfFov - (iy / (S - 1)) * fov;
+    for (let ix = 0; ix < S; ix++) {
+      const vCoord = -halfFov + (ix / (S - 1)) * fov;
+      const wx = mc[0] + uCoord * u0[0] + vCoord * v0[0];
+      const wy = mc[1] + uCoord * u0[1] + vCoord * v0[1];
+      const wz = mc[2] + uCoord * u0[2] + vCoord * v0[2];
+      const hu = sampleMniCT(wx, wy, wz);
+      sliceRaw[iy * S + ix] = hu;
+      if (hu < sMin) sMin = hu;
+      if (hu > sMax) sMax = hu;
+    }
+  }
+  const sliceU8 = new Uint8Array(S * S);
+  const sLo = Math.max(-200, sMin);
+  const sHi = Math.max(sLo + 400, Math.min(3400, sMax));
+  const sScale = 255 / (sHi - sLo);
+  for (let i = 0; i < S * S; i++) {
+    sliceU8[i] = Math.max(0, Math.min(255, Math.round((sliceRaw[i] - sLo) * sScale)));
+  }
+
+  // 72-bin polar angular sampling (5 deg steps) across core (COM: r=0.5..2.2mm) & streak ring (DiODe FFT: r=2.2..4.6mm)
+  // Differential subtraction of the symmetric shaft slice (4.5 mm proximal to marker) isolates pure marker asymmetry!
+  const nBins = 72;
+  const coreProf = new Float64Array(nBins);
+  const streakProf = new Float64Array(nBins);
+  let comU = 0, comV = 0, comW = 0;
+  let coreMean = 0, streakMean = 0;
+  const ctrlMc = [
+    mc[0] + dir[0] * 4.5,
+    mc[1] + dir[1] * 4.5,
+    mc[2] + dir[2] * 4.5,
+  ];
+
+  for (let b = 0; b < nBins; b++) {
+    const theta = (b / nBins) * Math.PI * 2;
+    const cu = Math.cos(theta), cv = Math.sin(theta);
+    const rx = cu * u0[0] + cv * v0[0];
+    const ry = cu * u0[1] + cv * v0[1];
+    const rz = cu * u0[2] + cv * v0[2];
+    let cSum = 0, cCnt = 0;
+    for (let r = 0.5; r <= 2.2; r += 0.3) {
+      const huM = sampleMniCT(mc[0] + r * rx, mc[1] + r * ry, mc[2] + r * rz);
+      const huC = sampleMniCT(ctrlMc[0] + r * rx, ctrlMc[1] + r * ry, ctrlMc[2] + r * rz);
+      cSum += (huM - huC); cCnt++;
+    }
+    const cAvg = cSum / cCnt;
+    coreProf[b] = cAvg;
+    coreMean += cAvg;
+
+    let stSum = 0, stCnt = 0;
+    for (let r = 2.5; r <= 4.8; r += 0.4) {
+      const huM = sampleMniCT(mc[0] + r * rx, mc[1] + r * ry, mc[2] + r * rz);
+      stSum += huM; stCnt++;
+    }
+    const stAvg = stSum / stCnt;
+    streakProf[b] = stAvg;
+    streakMean += stAvg;
+  }
+  coreMean /= nBins;
+  streakMean /= nBins;
+
+  // COM 1st harmonic on core ring
+  for (let b = 0; b < nBins; b++) {
+    const theta = (b / nBins) * Math.PI * 2;
+    const w = coreProf[b] - coreMean;
+    comU += w * Math.cos(theta);
+    comV += w * Math.sin(theta);
+    comW += Math.abs(w);
+  }
+  const comAngleDeg = wrapDeg180((Math.atan2(comV, comU) * 180) / Math.PI);
+
+  // DiODe v2: outer streak ring 1st + 2nd Fourier harmonics (immune to saturated core), fused with COM
+  let f1c = 0, f1s = 0, f2c = 0, f2s = 0, stEnergy = 0;
+  for (let b = 0; b < nBins; b++) {
+    const theta = (b / nBins) * Math.PI * 2;
+    const w = streakProf[b] - streakMean;
+    f1c += w * Math.cos(theta);
+    f1s += w * Math.sin(theta);
+    f2c += w * Math.cos(2 * theta);
+    f2s += w * Math.sin(2 * theta);
+    stEnergy += Math.abs(w);
+  }
+  const f1Mag = Math.hypot(f1c, f1s);
+  const f2Mag = Math.hypot(f2c, f2s);
+  let diodeAngleDeg = comAngleDeg;
+  if (f1Mag > 1e-3 || f2Mag > 1e-3) {
+    const f1Ang = Math.atan2(f1s, f1c);
+    const h2Axis = 0.5 * Math.atan2(f2s, f2c);
+    const d0 = Math.cos(h2Axis - f1Ang);
+    const h2Resolved = d0 >= 0 ? h2Axis : h2Axis + Math.PI;
+    const comRad = (comAngleDeg * Math.PI) / 180;
+    const combU = 0.65 * (f1c / Math.max(1e-5, f1Mag)) + 0.15 * Math.cos(h2Resolved) + 0.20 * Math.cos(comRad);
+    const combV = 0.65 * (f1s / Math.max(1e-5, f1Mag)) + 0.15 * Math.sin(h2Resolved) + 0.20 * Math.sin(comRad);
+    diodeAngleDeg = wrapDeg180((Math.atan2(combV, combU) * 180) / Math.PI);
+  }
+
+  const finalDeg = Math.round((method === "com" ? comAngleDeg : diodeAngleDeg) * 10) / 10;
+  const altDeg = Math.round(wrapDeg180(finalDeg + 180) * 10) / 10;
+
+  // Normalized polar profile [0..1] for radar plot
+  const rawProf = method === "com" ? coreProf : coreProf.map((v, i) => 0.65 * (v - coreMean) + 0.35 * (streakProf[i] - streakMean));
+  let pMin = Infinity, pMax = -Infinity;
+  for (let i = 0; i < nBins; i++) {
+    if (rawProf[i] < pMin) pMin = rawProf[i];
+    if (rawProf[i] > pMax) pMax = rawProf[i];
+  }
+  const polarProfile = new Float32Array(nBins);
+  const pSpan = Math.max(1e-4, pMax - pMin);
+  for (let i = 0; i < nBins; i++) polarProfile[i] = (rawProf[i] - pMin) / pSpan;
+
+  // Confidence score (combines angular SNR + polar angle reliability)
+  const snr = Math.min(1, (Math.hypot(comU, comV) / Math.max(1e-4, comW)) * 1.45 + (f1Mag / Math.max(1e-4, stEnergy)) * 0.4);
+  const polarFactor = polarAngleDeg <= 35 ? 1.0 : polarAngleDeg <= 55 ? 0.78 : 0.48;
+  const confidence = Math.max(15, Math.min(99, Math.round(snr * polarFactor * 100)));
+
+  return {
+    method,
+    angleDeg: finalDeg,
+    comAngleDeg: Math.round(comAngleDeg * 10) / 10,
+    diodeAngleDeg: Math.round(diodeAngleDeg * 10) / 10,
+    altAngleDeg: altDeg,
+    polarAngleDeg,
+    polarQuality,
+    confidence,
+    markerDistMm: markerDist,
+    sliceSize: S,
+    sliceFovMm: fov,
+    sliceU8,
+    polarProfile,
+  };
+}
+
+// Dual-Plane Fluoroscopy / X-Ray (AP + Lateral) Trigonometric Orientation Solver
+export function estimateOrientationFromXray(lead, apOffset, latOffset) {
+  // apOffset in [-1, 1]: -1 = Marker left (-X RAS), +1 = Marker right (+X RAS)
+  // latOffset in [-1, 1]: -1 = Marker posterior (-Y RAS), +1 = Marker anterior (+Y RAS)
+  const { u0, v0 } = leadOrthonormalBasis(lead.ringDeg, lead.arcDeg);
+  const vec = [apOffset, latOffset, 0];
+  const len = Math.hypot(apOffset, latOffset);
+  if (len < 1e-3) {
+    return { angleDeg: 0, confidence: 0, note: "Set AP and/or Lateral marker offset to solve roll angle." };
+  }
+  const projU = vec[0] * u0[0] + vec[1] * u0[1] + vec[2] * u0[2];
+  const projV = vec[0] * v0[0] + vec[1] * v0[1] + vec[2] * v0[2];
+  const angleDeg = Math.round(wrapDeg180((Math.atan2(projV, projU) * 180) / Math.PI) * 10) / 10;
+  const confidence = Math.min(99, Math.round(70 + Math.min(1, len) * 28));
+  return {
+    angleDeg,
+    altAngleDeg: Math.round(wrapDeg180(angleDeg + 180) * 10) / 10,
+    confidence,
+    note: `Resolved uniquely from AP (${apOffset >= 0 ? "+" : ""}${apOffset.toFixed(2)}) & Lateral (${latOffset >= 0 ? "+" : ""}${latOffset.toFixed(2)}) marker projections.`,
+  };
+}
