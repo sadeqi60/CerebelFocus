@@ -251,7 +251,7 @@ function render({ model, el }) {
     sliceSource: "7t", // "7t" | "patient_mri" | "patient_ct" | "blend"
     postopModality: "ct", // "ct" | "mri"
     brainShiftPass: true,
-    huThreshold: 1800,
+    huThreshold: 2600,
     mriVoidCutoff: 0.25,
     showCtArtifact3D: true,
     warpNudge: { cx: 0, cy: -56, cz: -32, dx: 0, dy: 0, dz: 0, sigma: 16 },
@@ -304,6 +304,8 @@ function render({ model, el }) {
   ]);
   let visibleStructCodes = new Set(CLINICAL_PRESETS["Ataxia — Dentate Nucleus (Bilateral)"].structures);
   let selectedAtlasFilter = "all";
+  let contactRoisOnlyOnLoad = true;
+  let atlasFilterStatus = "";
   let visibleHemi = { lh: true, rh: true, midline: true };
 
   // ---- DOM Shell ----
@@ -825,6 +827,57 @@ function render({ model, el }) {
     structEntries.push({ meta: s, mesh, mat, pts });
   }
 
+  // Helper: test whether a cerebellar structure entry contains or touches any enabled lead contact
+  function getAllEnabledContactPts() {
+    const pts = [];
+    for (const lead of leads) {
+      if (!lead.enabled) continue;
+      const { list } = getLeadContacts(lead);
+      const rPad = Math.max(2.2, lead.vtaRadiusMm || 2.5);
+      for (const c of list) pts.push({ x: c.center[0], y: c.center[1], z: c.center[2], r: rPad });
+    }
+    return pts;
+  }
+
+  function structureContainsContacts(entry, contactPts) {
+    if (!contactPts.length) return false;
+    const bb = entry.meta.bbox;
+    const pts = entry.pts;
+    for (const cp of contactPts) {
+      const r = cp.r;
+      if (bb) {
+        if (cp.x < bb[0][0] - r || cp.x > bb[1][0] + r ||
+            cp.y < bb[0][1] - r || cp.y > bb[1][1] + r ||
+            cp.z < bb[0][2] - r || cp.z > bb[1][2] + r) continue;
+      }
+      const r2 = r * r;
+      for (let i = 0; i < pts.length; i += 3) {
+        const dx = pts[i] - cp.x, dy = pts[i + 1] - cp.y, dz = pts[i + 2] - cp.z;
+        if (dx * dx + dy * dy + dz * dz <= r2) return true;
+      }
+    }
+    return false;
+  }
+
+  function filterVisibleToLeadContacts(onlyAtlasId = null) {
+    const cPts = getAllEnabledContactPts();
+    if (!onlyAtlasId) visibleStructCodes.clear();
+    let hitCount = 0;
+    for (const en of structEntries) {
+      if (onlyAtlasId && en.meta.atlas !== onlyAtlasId) continue;
+      const hit = structureContainsContacts(en, cPts);
+      if (hit) {
+        visibleStructCodes.add(en.meta.code);
+        en.mesh.visible = visibleHemi[en.meta.hemi];
+        hitCount++;
+      } else {
+        visibleStructCodes.delete(en.meta.code);
+        en.mesh.visible = false;
+      }
+    }
+    return hitCount;
+  }
+
   // ---- Build Connectome Streamlines ----
   const tractEntries = [];
   for (const t of tractsMeta) {
@@ -1069,6 +1122,10 @@ function render({ model, el }) {
         }
         const c = getActiveLeadCentroid(leads[0]);
         slicePos = { x: c[0], y: c[1], z: c[2] };
+        if (contactRoisOnlyOnLoad) {
+          const hits = filterVisibleToLeadContacts(null);
+          atlasFilterStatus = `Auto-filtered to <b>${hits}</b> cerebellar/ataxia ROIs containing reconstructed lead contacts.`;
+        }
       }
     }
     updateAll(true);
@@ -1619,10 +1676,11 @@ function render({ model, el }) {
           ? `<div class="fdbs-slider-row"><span>CT Metal HU</span><input type="range" id="p-hu" min="1000" max="3000" step="50" value="${patient.huThreshold}"/><span class="fdbs-val" id="p-hu-v">${patient.huThreshold}</span></div>`
           : `<div class="fdbs-slider-row"><span>MRI Void</span><input type="range" id="p-void" min="0.08" max="0.50" step="0.02" value="${patient.mriVoidCutoff}"/><span class="fdbs-val" id="p-void-v">${patient.mriVoidCutoff.toFixed(2)}</span></div>`}
         <div class="fdbs-row" style="gap:6px;">
-          <button class="fdbs-btn active" id="p-run-all" style="flex:1;" ${patient.busy || !patient.mriVol ? "disabled" : ""}>Run Full Pipeline</button>
+          <button class="fdbs-btn active" id="p-run-all" style="flex:1;" ${patient.busy || !patient.mriVol ? "disabled" : ""}>${patient.busy ? `<span class="fdbs-spinner-sm"></span>Running…` : `Run Full Pipeline`}</button>
           <button class="fdbs-btn" id="p-fit-ct" ${patient.busy || !patient.ctVol ? "disabled" : ""}>Auto-Fit Leads</button>
         </div>
-        <div class="fdbs-log" id="p-log">${patient.statusLog}</div>
+        ${patient.busy ? `<div class="fdbs-busy-banner" id="p-busy-banner"><span class="fdbs-spinner"></span><span id="p-busy-text">${patient.statusLog}</span></div>` : ""}
+        <div class="fdbs-log" id="p-log" ${patient.busy ? `style="display:none;"` : ""}>${patient.statusLog}</div>
       `;
       tabBody.appendChild(runCard);
 
@@ -1647,6 +1705,8 @@ function render({ model, el }) {
         patient.statusLog = msg;
         const lEl = runCard.querySelector("#p-log");
         if (lEl) lEl.innerHTML = msg;
+        const bEl = runCard.querySelector("#p-busy-text");
+        if (bEl) bEl.innerHTML = msg;
       };
 
       upCard.querySelector("#p-mri-file").addEventListener("change", async (e) => {
@@ -1804,6 +1864,10 @@ function render({ model, el }) {
           if (patient.leadRes) {
             const L = patient.leadRes.left, R = patient.leadRes.right;
             lines.push(`<b>3. ${patient.postopModality.toUpperCase()} Auto-Fit</b>: L=${L ? `(${L.tip.join(", ")})` : "none"}, R=${R ? `(${R.tip.join(", ")})` : "none"}`);
+            const weak = [["L", L], ["R", R]].filter(([, f]) => f && f.robust === false).map(([s]) => s);
+            if (weak.length) {
+              lines.push(`<span style="color:#f59e0b">⚠ QC: no clean straight shaft found for ${weak.join(" &amp; ")} — check posterior-fossa slices &amp; CT Metal HU threshold.</span>`);
+            }
           }
           // Auto-run DiODe v2 directional orientation if Post-op CT is present
           if (patient.ctVol && patient.postopModality === "ct") {
@@ -2570,6 +2634,15 @@ function render({ model, el }) {
           <label class="fdbs-item-check"><input type="checkbox" id="h-rh" ${visibleHemi.rh ? "checked" : ""}/> Right</label>
           <label class="fdbs-item-check"><input type="checkbox" id="h-mid" ${visibleHemi.midline ? "checked" : ""}/> Vermis / Mid</label>
         </div>
+        <label class="fdbs-item-check" title="When toggling a cerebellar atlas, automatically show only ROIs containing lead contacts">
+          <input type="checkbox" id="fdbs-contact-rois-only" ${contactRoisOnlyOnLoad ? "checked" : ""}/>
+          <span>Auto-show only ROIs containing lead contacts</span>
+        </label>
+        <div class="fdbs-row" style="gap:6px;">
+          <button class="fdbs-btn active" id="fdbs-filter-contact-rois" style="flex:1;font-size:12px;">Show Contact ROIs Only</button>
+          <button class="fdbs-btn" id="fdbs-show-all-rois" style="font-size:12px;">Show All</button>
+        </div>
+        ${atlasFilterStatus ? `<div class="fdbs-log" style="font-size:11.5px;">${atlasFilterStatus}</div>` : ""}
       `;
       tabBody.appendChild(optCard);
 
@@ -2645,11 +2718,35 @@ function render({ model, el }) {
           const aid = btn.dataset.atlasToggle;
           const codes = [...new Set(meshesMeta.filter((s) => s.atlas === aid).map((s) => s.code))];
           const anyOn = codes.some((c) => visibleStructCodes.has(c));
-          if (anyOn) codes.forEach((c) => visibleStructCodes.delete(c));
-          else codes.forEach((c) => visibleStructCodes.add(c));
+          if (anyOn) {
+            codes.forEach((c) => visibleStructCodes.delete(c));
+            atlasFilterStatus = `Hidden all ROIs in <b>${aid}</b>.`;
+          } else if (contactRoisOnlyOnLoad) {
+            const hits = filterVisibleToLeadContacts(aid);
+            atlasFilterStatus = `<b>${aid}</b>: showing <b>${hits}</b> / ${codes.length} ROIs containing lead contacts.`;
+          } else {
+            codes.forEach((c) => visibleStructCodes.add(c));
+            atlasFilterStatus = `<b>${aid}</b>: showing all ${codes.length} ROIs.`;
+          }
           applyVis();
           renderSidebar();
         });
+      });
+      optCard.querySelector("#fdbs-contact-rois-only").addEventListener("change", (e) => {
+        contactRoisOnlyOnLoad = e.target.checked;
+      });
+      optCard.querySelector("#fdbs-filter-contact-rois").addEventListener("click", () => {
+        const hits = filterVisibleToLeadContacts(null);
+        atlasFilterStatus = `Filtered all 5 cerebellar atlases: showing <b>${hits}</b> ROIs containing lead contacts.`;
+        renderSidebar();
+      });
+      optCard.querySelector("#fdbs-show-all-rois").addEventListener("click", () => {
+        for (const en of structEntries) {
+          visibleStructCodes.add(en.meta.code);
+          en.mesh.visible = visibleHemi[en.meta.hemi];
+        }
+        atlasFilterStatus = `Showing all <b>${structEntries.length}</b> cerebellar &amp; ataxia ROIs.`;
+        renderSidebar();
       });
       atlasCard.querySelectorAll("[data-atlas-filter]").forEach((btn) => {
         btn.addEventListener("click", () => {
@@ -2810,23 +2907,68 @@ function render({ model, el }) {
 
   function buildCSVString() {
     const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const atlasByCode = Object.fromEntries(meshesMeta.map((s) => [s.code, s.atlas || "focus_nuclei"]));
     const rows = [
-      ["SECTION", "ID_OR_CODE", "NAME_OR_MODEL", "HEMI_OR_CONTACTS", "METRIC_1", "METRIC_2", "METRIC_3", "METRIC_4"],
+      ["SECTION", "ID_OR_CODE", "NAME_OR_MODEL", "ATLAS_OR_HEMI", "METRIC_1", "METRIC_2", "METRIC_3", "METRIC_4"],
     ];
+    if (patient.mriVol) {
+      rows.push(["PIPELINE_INPUT", "PREOP_MRI", patient.mriVol.name, "native", `shape=${patient.mriVol.shape.join("x")}`, `spacing=${patient.mriVol.spacing.map((v) => v.toFixed(2)).join("x")}mm`, `range=[${Math.round(patient.mriVol.min)},${Math.round(patient.mriVol.max)}]`, ""]);
+    }
+    if (patient.ctVol) {
+      rows.push(["PIPELINE_INPUT", `POSTOP_${patient.postopModality.toUpperCase()}`, patient.ctVol.name, "native", `shape=${patient.ctVol.shape.join("x")}`, `spacing=${patient.ctVol.spacing.map((v) => v.toFixed(2)).join("x")}mm`, `range=[${Math.round(patient.ctVol.min)},${Math.round(patient.ctVol.max)}]`, ""]);
+    }
+    if (patient.coregRes) {
+      const cr = patient.coregRes, p = cr.params || {};
+      rows.push([
+        "PIPELINE_COREG", "6DOF_RIGID", `${patient.postopModality.toUpperCase()}->Preop_MRI`, patient.brainShiftPass ? "infratentorial_pass_on" : "infratentorial_pass_off",
+        `NMI=${cr.nmiBefore}->${cr.nmiAfter}`, `elapsed=${cr.elapsedMs}ms`,
+        `t=(${(p.tx || 0).toFixed(2)};${(p.ty || 0).toFixed(2)};${(p.tz || 0).toFixed(2)})mm`,
+        `r=(${(p.rx || 0).toFixed(2)};${(p.ry || 0).toFixed(2)};${(p.rz || 0).toFixed(2)})deg`,
+      ]);
+    }
+    if (patient.normRes) {
+      const nr = patient.normRes, p = nr.params || {};
+      rows.push([
+        "PIPELINE_NORM", "MRI->MNI152_CEREBELLAR", nr.engine || "12-DOF", "5_cerebellar_atlases",
+        `NMI=${nr.nmiBefore}->${nr.nmiAfter}`, `elapsed=${nr.elapsedMs}ms`,
+        `t=(${(p.tx || 0).toFixed(2)};${(p.ty || 0).toFixed(2)};${(p.tz || 0).toFixed(2)})mm;r=(${(p.rx || 0).toFixed(2)};${(p.ry || 0).toFixed(2)};${(p.rz || 0).toFixed(2)})deg`,
+        `s=(${(p.sx || 1).toFixed(3)};${(p.sy || 1).toFixed(3)};${(p.sz || 1).toFixed(3)})`,
+      ]);
+      if (nr.synthStats) {
+        const sm = nr.synthStats;
+        rows.push(["PIPELINE_SYNTHMORPH", "FP16_CEREBELLAR_WARP", `EP=${sm.epUsed}`, `grid=${sm.gridSize}^3`, `meanDisp=${sm.meanSubcortexDispMm}mm`, `maxDisp=${sm.maxDispMm}mm`, `elapsed=${sm.elapsedMs}ms`, ""]);
+      }
+    }
+    const wn = patient.warpNudge;
+    if (wn && (Math.abs(wn.dx) > 0.01 || Math.abs(wn.dy) > 0.01 || Math.abs(wn.dz) > 0.01)) {
+      rows.push(["PIPELINE_WARPDRIVE", "GAUSSIAN_NUDGE", "Manual_Cerebellar_Refinement", `sigma=${wn.sigma}mm`, `dx=${wn.dx}mm`, `dy=${wn.dy}mm`, `dz=${wn.dz}mm`, `center=(${wn.cx};${wn.cy};${wn.cz})`]);
+    }
+    if (patient.leadRes) {
+      for (const side of ["left", "right"]) {
+        const lf = patient.leadRes[side];
+        if (!lf) continue;
+        rows.push(["LEAD_FIT_QC", side.toUpperCase(), `${patient.postopModality.toUpperCase()}_RANSAC_PCA`, lf.robust === false ? "CHECK_QC" : "ROBUST_PASS", `tip=(${lf.tip.join(";")})`, `ring=${lf.ringDeg};arc=${lf.arcDeg}`, `inlierVoxels=${lf.nVoxels}`, ""]);
+      }
+    }
+    for (const side of ["left", "right"]) {
+      const or = orientState.results?.[side];
+      if (!or) continue;
+      rows.push(["ORIENTATION_QC", side.toUpperCase(), or.method || "diode_v2", `polar=${or.polarAngleDeg}deg(${or.polarQuality})`, `angle=${or.angleDeg}deg`, `alt180=${or.altAngleDeg}deg`, `confidence=${or.confidence}%`, `markerDist=${or.markerDistMm}mm`]);
+    }
     for (const l of leads) {
       if (!l.enabled) continue;
       const c = getActiveLeadCentroid(l);
       rows.push([
-        "LEAD", l.label, l.model, l.activeContacts.join(";"),
+        "ATAXIA_LEAD", l.label, l.model, l.activeContacts.join(";"),
         `tip=(${l.tip.join(";")})`, `centroid=(${c.map((v) => v.toFixed(2)).join(";")})`,
         `ring=${l.ringDeg};arc=${l.arcDeg};rot=${l.rotDeg || 0}`, `I=${l.amplitudeMa}mA;rVTA=${l.vtaRadiusMm}mm`,
       ]);
     }
     for (const o of lastOverlaps) {
-      rows.push(["NUCLEUS_OVERLAP", o.code, o.name, o.hemi, `${o.vtaPct}% VTA`, `${o.overlapMm3} mm3`, `${o.structPct}% struct`, `${o.distMm} mm`]);
+      rows.push(["CEREBELLAR_ROI_OVERLAP", o.code, o.name, `${atlasByCode[o.code] || "atlas"}:${o.hemi}`, `${o.vtaPct}% VTA`, `${o.overlapMm3} mm3`, `${o.structPct}% struct`, `${o.distMm} mm`]);
     }
     for (const h of lastTractHits) {
-      rows.push(["TRACT_RECRUITED", h.id, h.name, h.hemi, `${h.activatedPct}%`, `${h.activatedLines}/${h.totalLines}`, h.group, ""]);
+      rows.push(["ATAXIA_TRACT_RECRUITED", h.id, h.name, h.hemi, `${h.activatedPct}%`, `${h.activatedLines}/${h.totalLines}`, h.group, ""]);
     }
     return rows.map((r) => r.map(esc).join(",")).join("\n");
   }
@@ -2835,20 +2977,36 @@ function render({ model, el }) {
     const blob = new Blob([buildCSVString()], { type: "text/csv;charset=utf-8" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "CerebelFocus_Data.csv";
+    a.download = "CerebelFocus_Ataxia_Data.csv";
     a.click();
     URL.revokeObjectURL(a.href);
   }
 
   function buildJSONString() {
+    const fmtOrient = (o) => o ? {
+      method: o.method, angleDeg: o.angleDeg, altAngleDeg: o.altAngleDeg,
+      comAngleDeg: o.comAngleDeg, diodeAngleDeg: o.diodeAngleDeg,
+      polarAngleDeg: o.polarAngleDeg, polarQuality: o.polarQuality,
+      confidence: o.confidence, markerDistMm: o.markerDistMm,
+    } : null;
+    const atlasByCode = Object.fromEntries(meshesMeta.map((s) => [s.code, s.atlas || "focus_nuclei"]));
     return JSON.stringify({
-      app: "CerebelFocus (Cerebellar Ataxia Multi-Atlas DBS)",
-      atlas: "FOCUS Atlas (Friedrich et al., Neuron 2027)",
-      doi: "https://doi.org/10.1016/j.neuron.2026.11.003",
+      app: "CerebelFocus (Cerebellar Ataxia Multi-Atlas DBS Studio)",
+      atlases: ATLAS_CATALOG.map(({ id, label, ref }) => ({ id, label, ref })),
+      generatedAt: new Date().toISOString(),
       preset: presetSel.value,
+      pipeline: {
+        preopMri: patient.mriVol ? { name: patient.mriVol.name, shape: patient.mriVol.shape, spacingMm: patient.mriVol.spacing } : null,
+        postopScan: patient.ctVol ? { name: patient.ctVol.name, modality: patient.postopModality, shape: patient.ctVol.shape, spacingMm: patient.ctVol.spacing } : null,
+        coregistration: patient.coregRes ? { nmiBefore: patient.coregRes.nmiBefore, nmiAfter: patient.coregRes.nmiAfter, elapsedMs: patient.coregRes.elapsedMs, brainShiftPass: patient.brainShiftPass, params: patient.coregRes.params } : null,
+        normalization: patient.normRes ? { engine: patient.normRes.engine, nmiBefore: patient.normRes.nmiBefore, nmiAfter: patient.normRes.nmiAfter, elapsedMs: patient.normRes.elapsedMs, params: patient.normRes.params, synthMorph: patient.normRes.synthStats || null } : null,
+        warpDriveNudge: patient.warpNudge,
+        leadFitQC: patient.leadRes ? { modality: patient.leadRes.modality, left: patient.leadRes.left, right: patient.leadRes.right, leftCount: patient.leadRes.leftCount, rightCount: patient.leadRes.rightCount } : null,
+        orientationQC: { method: orientState.method, left: fmtOrient(orientState.results?.left), right: fmtOrient(orientState.results?.right) },
+      },
       leads,
       annotations: annotations.map(({ pos3D, color, text }) => ({ pos3D, color, text })),
-      overlappingStructures: lastOverlaps,
+      overlappingStructures: lastOverlaps.map((o) => ({ ...o, atlas: atlasByCode[o.code] || "focus_nuclei" })),
       activatedTracts: lastTractHits,
     }, null, 2);
   }
@@ -2972,13 +3130,13 @@ function render({ model, el }) {
     doc.setFontSize(18);
     doc.text("CerebelFocus", 14, 12);
     doc.setFont("helvetica", "normal");
-    doc.setFontSize(9.5);
-    doc.text("Subcortical Localization & Connectomics  |  Friedrich et al., Neuron (2027)  |  doi:10.1016/j.neuron.2026.11.003", 14, 19);
+    doc.setFontSize(8.8);
+    doc.text("Cerebellar Ataxia Multi-Atlas DBS Studio  |  SUIT · Nettekoven 2024 · MDTB · Buckner · FOCUS 100 um · SynthMorph", 14, 19);
 
     doc.setTextColor(20, 30, 55);
     doc.setFont("helvetica", "normal");
     doc.setFontSize(9);
-    doc.text(`Target Preset: ${presetSel.value}     |     Generated: ${new Date().toLocaleString()}`, 14, 33);
+    doc.text(`Ataxia Protocol / Preset: ${presetSel.value}     |     Generated: ${new Date().toLocaleString()}`, 14, 33);
 
     const aspect = (renderer.domElement.width || 16) / (renderer.domElement.height || 9);
     const w3d = 182;
@@ -2992,7 +3150,7 @@ function render({ model, el }) {
     doc.setFont("helvetica", "bold");
     doc.setFontSize(10.5);
     doc.setTextColor(0, 33, 165);
-    doc.text("7T Ex Vivo / Patient MNI Tri-Planar Slices", 14, y);
+    doc.text("7T Ex Vivo / Patient Cerebellar & Posterior-Fossa MNI Tri-Planar Slices", 14, y);
     y += 3;
     const sw = 58, sh = 42;
     doc.addImage(imgAx, "PNG", 14, y, sw, sh);
@@ -3009,7 +3167,7 @@ function render({ model, el }) {
     doc.setFont("helvetica", "bold");
     doc.setFontSize(10.5);
     doc.setTextColor(0, 33, 165);
-    doc.text("1. DBS Electrode & Stimulation Parameters", 14, y);
+    doc.text("1. Cerebellar DBS Electrode & Stimulation Parameters", 14, y);
     y += 5;
     doc.setFont("helvetica", "normal");
     doc.setFontSize(8.5);
@@ -3025,50 +3183,145 @@ function render({ model, el }) {
       y += split.length * 4.5 + 1.5;
     }
 
-    doc.addPage();
-    doc.setFillColor(0, 33, 165);
-    doc.rect(0, 0, 210, 12, "F");
-    doc.setTextColor(255, 255, 255);
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(10.5);
-    doc.text("CerebelFocus — Cerebellar Ataxia Multi-Atlas Localization & Connectomics", 14, 8);
+    const addPageHeader = (subtitle) => {
+      doc.addPage();
+      doc.setFillColor(0, 33, 165);
+      doc.rect(0, 0, 210, 12, "F");
+      doc.setFillColor(250, 70, 22);
+      doc.rect(0, 12, 210, 1.2, "F");
+      doc.setTextColor(255, 255, 255);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(10.5);
+      doc.text(subtitle, 14, 8);
+      return 21;
+    };
 
-    let y2 = 22;
-    doc.setTextColor(0, 33, 165);
-    doc.setFontSize(11.5);
-    doc.text("2. VTA Anatomical Localization (FOCUS 100 um Nuclei)", 14, y2);
-    y2 += 6;
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(9);
-    doc.setTextColor(15, 23, 42);
-    doc.text("Code", 14, y2); doc.text("Structure Name", 34, y2); doc.text("Hemi", 112, y2);
-    doc.text("% VTA", 130, y2); doc.text("Overlap (mm3)", 150, y2); doc.text("Dist (mm)", 180, y2);
-    doc.line(14, y2 + 1.5, 196, y2 + 1.5);
-    y2 += 6;
-    doc.setFont("helvetica", "normal");
-    for (const o of lastOverlaps.slice(0, 18)) {
-      doc.text(o.code, 14, y2); doc.text(o.name.slice(0, 42), 34, y2); doc.text(o.hemi, 112, y2);
-      doc.text(`${o.vtaPct}%`, 130, y2); doc.text(`${o.overlapMm3}`, 150, y2); doc.text(`${o.distMm}`, 180, y2);
-      y2 += 5.2;
+    let y2 = addPageHeader("CerebelFocus — Ataxia Quantitative Localization, Pipeline QC & Connectomics");
+    let secNum = 2;
+
+    const hasPipelineData = Boolean(patient.coregRes || patient.normRes || patient.leadRes || orientState.results?.left || orientState.results?.right);
+    if (hasPipelineData) {
+      doc.setTextColor(0, 33, 165);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(11.5);
+      doc.text(`${secNum++}. Infratentorial Native-to-MNI Pipeline, Co-Registration & Orientation QC`, 14, y2);
+      y2 += 5.5;
+
+      const qcLines = [];
+      if (patient.mriVol) qcLines.push(["Pre-op MRI", `${patient.mriVol.name}  |  Shape: ${patient.mriVol.shape.join("x")}  |  Voxel: ${patient.mriVol.spacing.map((v) => v.toFixed(2)).join("x")} mm`]);
+      if (patient.ctVol) qcLines.push([`Post-op ${patient.postopModality.toUpperCase()}`, `${patient.ctVol.name}  |  Shape: ${patient.ctVol.shape.join("x")}  |  Voxel: ${patient.ctVol.spacing.map((v) => v.toFixed(2)).join("x")} mm`]);
+      if (patient.coregRes) {
+        const cr = patient.coregRes, p = cr.params || {};
+        qcLines.push(["6-DOF Co-Reg", `NMI: ${cr.nmiBefore} -> ${cr.nmiAfter} (${cr.elapsedMs} ms)  |  t=(${(p.tx || 0).toFixed(1)}, ${(p.ty || 0).toFixed(1)}, ${(p.tz || 0).toFixed(1)}) mm  |  r=(${(p.rx || 0).toFixed(1)}, ${(p.ry || 0).toFixed(1)}, ${(p.rz || 0).toFixed(1)}) deg`]);
+      }
+      if (patient.normRes) {
+        const nr = patient.normRes, p = nr.params || {};
+        qcLines.push(["Cerebellar Norm", `${nr.engine}  |  NMI: ${nr.nmiBefore} -> ${nr.nmiAfter} (${nr.elapsedMs} ms)`]);
+        qcLines.push(["Affine Params", `t=(${(p.tx || 0).toFixed(1)}, ${(p.ty || 0).toFixed(1)}, ${(p.tz || 0).toFixed(1)}) mm  |  r=(${(p.rx || 0).toFixed(1)}, ${(p.ry || 0).toFixed(1)}, ${(p.rz || 0).toFixed(1)}) deg  |  s=(${(p.sx || 1).toFixed(3)}, ${(p.sy || 1).toFixed(3)}, ${(p.sz || 1).toFixed(3)})`]);
+        if (nr.synthStats) {
+          const sm = nr.synthStats;
+          qcLines.push(["SynthMorph FP16", `EP: ${sm.epUsed}  |  Grid: ${sm.gridSize}^3 @ 2 mm (Cerebellar Center)  |  Mean Disp: ${sm.meanSubcortexDispMm} mm  |  Max: ${sm.maxDispMm} mm`]);
+        }
+      }
+      const wn = patient.warpNudge;
+      if (wn && (Math.abs(wn.dx) > 0.01 || Math.abs(wn.dy) > 0.01 || Math.abs(wn.dz) > 0.01)) {
+        qcLines.push(["Mini-WarpDrive", `dx=${wn.dx.toFixed(1)} mm, dy=${wn.dy.toFixed(1)} mm, dz=${wn.dz.toFixed(1)} mm, sigma=${wn.sigma} mm`]);
+      }
+      if (patient.leadRes) {
+        for (const side of ["left", "right"]) {
+          const lf = patient.leadRes[side];
+          if (!lf) continue;
+          qcLines.push([`Auto-Fit (${side === "left" ? "L" : "R"})`, `Tip=(${lf.tip.join(", ")}) mm  |  Ring=${lf.ringDeg} deg, Arc=${lf.arcDeg} deg  |  Inliers=${lf.nVoxels} vox  |  RANSAC: ${lf.robust === false ? "CHECK SLICE" : "PASS"}`]);
+        }
+      }
+      for (const side of ["left", "right"]) {
+        const or = orientState.results?.[side];
+        if (!or) continue;
+        const note = or.polarAngleDeg > 55 ? " [Suboccipital >55 deg: verify via X-Ray]" : "";
+        qcLines.push([`Orient (${side === "left" ? "L" : "R"})`, `${or.method === "com" ? "CT COM" : "CT DiODe v2"}: phi=${or.angleDeg >= 0 ? "+" : ""}${or.angleDeg} deg | Polar=${or.polarAngleDeg} deg (${or.polarQuality}) | Conf=${or.confidence}%${note}`]);
+      }
+
+      const boxH = qcLines.length * 5.2 + 5;
+      doc.setFillColor(243, 246, 253);
+      doc.setDrawColor(196, 212, 240);
+      doc.setLineWidth(0.3);
+      doc.roundedRect(14, y2 - 1.5, 182, boxH, 2, 2, "FD");
+      y2 += 3;
+      doc.setFontSize(8.1);
+      for (const [k, v] of qcLines) {
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(0, 33, 165);
+        doc.text(k, 17, y2);
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(15, 23, 42);
+        const clipped = doc.splitTextToSize(v, 145);
+        doc.text(clipped[0], 48, y2);
+        y2 += 5.2;
+      }
+      y2 += 5.5;
     }
 
-    y2 += 8;
+    const atlasShortByCode = Object.fromEntries(meshesMeta.map((s) => {
+      const cat = ATLAS_CATALOG.find((a) => a.id === s.atlas);
+      return [s.code, cat ? cat.short : "FOCUS"];
+    }));
+
+    if (y2 > 225) y2 = addPageHeader("CerebelFocus — Multi-Atlas Cerebellar VTA Localization");
+    doc.setTextColor(0, 33, 165);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(11.5);
+    doc.text(`${secNum++}. Multi-Atlas Cerebellar VTA Localization (FOCUS · SUIT · Nettekoven 2024 · MDTB · Buckner)`, 14, y2);
+    y2 += 6;
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(8.6);
+    doc.setTextColor(15, 23, 42);
+    doc.text("Atlas", 14, y2); doc.text("Code", 29, y2); doc.text("Cerebellar / Circuit Structure", 51, y2); doc.text("Hemi", 120, y2);
+    doc.text("% VTA", 136, y2); doc.text("Vol (mm3)", 155, y2); doc.text("Dist (mm)", 179, y2);
+    doc.setDrawColor(180, 195, 220);
+    doc.line(14, y2 + 1.5, 196, y2 + 1.5);
+    y2 += 5.8;
+    doc.setFont("helvetica", "normal");
+    for (const o of lastOverlaps.slice(0, 22)) {
+      if (y2 > 282) {
+        y2 = addPageHeader("CerebelFocus — Multi-Atlas VTA Localization (Continued)");
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8.6);
+        doc.setTextColor(15, 23, 42);
+      }
+      doc.text(atlasShortByCode[o.code] || "FOCUS", 14, y2);
+      doc.text(String(o.code).slice(0, 11), 29, y2);
+      doc.text(o.name.slice(0, 36), 51, y2);
+      doc.text(o.hemi, 120, y2);
+      doc.text(`${o.vtaPct}%`, 136, y2);
+      doc.text(`${o.overlapMm3}`, 155, y2);
+      doc.text(`${o.distMm}`, 179, y2);
+      y2 += 5.0;
+    }
+
+    y2 += 7;
+    if (y2 > 245) y2 = addPageHeader("CerebelFocus — Ataxia Connectomic Fiber Filtering");
     doc.setFont("helvetica", "bold");
     doc.setFontSize(11.5);
     doc.setTextColor(250, 70, 22);
-    doc.text("3. Connectomic Fiber Filtering (Recruited FOCUS Pathways)", 14, y2);
+    doc.text(`${secNum++}. Ataxia Connectomic Fiber Filtering (dDRTT · ndDRTT · SCP/MCP/ICP · Guillain-Mollaret)`, 14, y2);
     y2 += 6;
-    doc.setFontSize(9);
+    doc.setFontSize(8.6);
     doc.setTextColor(15, 23, 42);
-    doc.text("Pathway", 14, y2); doc.text("Circuit Group", 95, y2); doc.text("Hemi", 150, y2); doc.text("% Recruited", 166, y2);
+    doc.text("Ataxia Pathway", 14, y2); doc.text("Circuit Group", 95, y2); doc.text("Hemi", 150, y2); doc.text("% Recruited", 166, y2);
+    doc.setDrawColor(235, 195, 180);
     doc.line(14, y2 + 1.5, 196, y2 + 1.5);
-    y2 += 6;
+    y2 += 5.8;
     doc.setFont("helvetica", "normal");
     for (const h of lastTractHits.slice(0, 22)) {
-      if (y2 > 280) break;
+      if (y2 > 282) {
+        y2 = addPageHeader("CerebelFocus — Ataxia Connectomic Fiber Filtering (Continued)");
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8.6);
+        doc.setTextColor(15, 23, 42);
+      }
       doc.text(h.name.slice(0, 44), 14, y2); doc.text(h.group.slice(0, 28), 95, y2);
       doc.text(h.hemi, 150, y2); doc.text(`${h.activatedPct}% (${h.activatedLines}/${h.totalLines})`, 166, y2);
-      y2 += 5.2;
+      y2 += 5.0;
     }
     return doc;
   }

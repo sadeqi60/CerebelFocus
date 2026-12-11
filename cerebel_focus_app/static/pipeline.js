@@ -273,10 +273,10 @@ export function generateSyntheticNativeCase(mniRefVol, postopModality = "ct") {
   const [sx, sy, sz] = mniRefVol.spacing;
   const [ox, oy, oz] = [mniRefVol.affine[3], mniRefVol.affine[7], mniRefVol.affine[11]];
 
-  // Ground-truth bilateral STN DBS electrodes in MNI space (with realistic directional C-marker rotation!)
+  // Ground-truth bilateral Dorsal Dentate Nucleus DBS electrodes in MNI space (with realistic C-marker rotation!)
   const leadDefs = [
-    { tip: [-12.0, -13.4, -8.2], dir: [0.2756, 0.4514, 0.8488], ringDeg: 62, arcDeg: 16, rotDeg: 35, markerDist: 10.75 },
-    { tip: [12.2, -13.2, -8.0], dir: [-0.2756, 0.4514, 0.8488], ringDeg: 62, arcDeg: -16, rotDeg: -28, markerDist: 10.75 },
+    { tip: [-13.8, -58.6, -34.7], dir: [0.1392, 0.2563, 0.9565], ringDeg: 75, arcDeg: 8, rotDeg: 35, markerDist: 10.75 },
+    { tip: [15.0, -58.7, -34.7], dir: [-0.1392, 0.2563, 0.9565], ringDeg: 75, arcDeg: -8, rotDeg: -28, markerDist: 10.75 },
   ];
   for (const ld of leadDefs) {
     const b = leadOrthonormalBasis(ld.ringDeg, ld.arcDeg);
@@ -682,11 +682,11 @@ async function runSynthMorphWebGPU(mriVol, mniRefVol, affineMniToNative, onnxBuf
     _cachedOrtKey = `${onnxBuffer.byteLength}_${epUsed}`;
   }
 
-  // Sample fixed (MNI152) and affine-prealigned moving (Pre-op MRI) on N^3 LIA 2mm grid centered on subcortex (0, -12, 0)
-  onProgress(`Sampling ${N}³ 2 mm LIA volumes for SynthMorph (${epUsed})...`);
+  // Sample fixed (MNI152) and affine-prealigned moving (Pre-op MRI) on N^3 LIA 2mm grid centered on cerebellum & brainstem (0, -44, -22)
+  onProgress(`Sampling ${N}³ 2 mm LIA cerebellar volumes for SynthMorph (${epUsed})...`);
   await new Promise((r) => setTimeout(r, 10));
   const sp = 2.0;
-  const center = [0, -12, 0];
+  const center = [0, -44, -22];
   let half, nVox, NN, inpFw, inpBw;
   const m = affineMniToNative;
   // Sample fixed/moving on an N^3 grid (rebuilt at 48^3 if we must fall back to slow single-thread WASM)
@@ -948,9 +948,9 @@ export async function normalizeMRItoMNI(mriVol, mniRefVol, options = {}, onProgr
   bestScore = computeNMI(mid.pts, mid.bins, mriVol, buildAffineMat(params), nBins);
   opt(mid, ["tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"], [{ t: 1.5, r: 1.2, s: 0.025 }, { t: 0.6, r: 0.5, s: 0.01 }]);
 
-  onProgress("Normalizing MRI → MNI152 (Stage 3: Subcortical ROI Refinement)...");
+  onProgress("Normalizing MRI → MNI152 (Stage 3: Infratentorial & Cerebellar ROI Refinement)...");
   await new Promise((r) => setTimeout(r, 10));
-  const subRoi = { xmin: -36, xmax: 36, ymin: -40, ymax: 22, zmin: -30, zmax: 22 };
+  const subRoi = { xmin: -48, xmax: 48, ymin: -84, ymax: 10, zmin: -56, zmax: 16 };
   const sub = sampleFixedGrid(mniRefVol, 3.2, subRoi, nBins);
   bestScore = computeNMI(sub.pts, sub.bins, mriVol, buildAffineMat(params), nBins);
   opt(sub, ["tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"], [{ t: 0.5, r: 0.4, s: 0.01 }, { t: 0.2, r: 0.2, s: 0.005 }]);
@@ -1185,7 +1185,7 @@ function refineTipByProfile(fit, sampleMni, isDark = false) {
   return fit;
 }
 
-export function reconstructLeadsFromCT(ctVol, mniToCtMat, warpNudge, huThreshold = 1800, warpField = null, options = {}) {
+export function reconstructLeadsFromCT(ctVol, mniToCtMat, warpNudge, huThreshold = 2600, warpField = null, options = {}) {
   const leftPts = [];
   const rightPts = [];
   const allVisPts = [];
